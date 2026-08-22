@@ -8802,11 +8802,21 @@ def _schedule_resume_hydration(
 
 
 def _session_pending_kind(sid: str) -> str:
-    for rid, (owner_sid, _ev) in list(_pending.items()):
-        if owner_sid != sid:
-            continue
-        event, _payload = _pending_prompt_payloads.get(rid, ("input.request", {}))
-        return str(event).removesuffix(".request")
+    """Return the pending prompt kind for ``sid`` from one locked snapshot.
+
+    ``_pending`` and ``_pending_prompt_payloads`` are a single registry; read
+    both while holding ``_prompt_lock`` so orphan reaping cannot observe a
+    half-registered request.  Lifecycle code takes locks in the documented
+    order: ``_session_resume_lock`` -> ``_sessions_lock`` -> ``_prompt_lock``.
+    Prompt responders never acquire a lifecycle lock while holding
+    ``_prompt_lock``, which keeps this inspection deadlock-safe.
+    """
+    with _prompt_lock:
+        for rid, (owner_sid, _ev) in _pending.items():
+            if owner_sid != sid:
+                continue
+            event, _payload = _pending_prompt_payloads.get(rid, ("input.request", {}))
+            return str(event).removesuffix(".request")
     return ""
 
 
@@ -12024,7 +12034,11 @@ def _respond(rid, params, key, *, allow_expired=False):
             if not remaining:
                 ev.set()
             return _ok(rid, {"status": "ok", "remaining": remaining})
-        _answers[r] = params.get(key, "")
+        # Cancellation and a response can both wake the waiter while its
+        # request remains in _pending.  The lifecycle lock makes the winner
+        # deterministic; never let a later response overwrite a cancellation
+        # (or another response).
+        _answers.setdefault(r, params.get(key, ""))
         ev.set()
     return _ok(rid, {"status": "ok"})
 

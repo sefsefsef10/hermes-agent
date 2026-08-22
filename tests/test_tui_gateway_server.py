@@ -4615,6 +4615,94 @@ def test_ws_orphan_reap_closes_worker_when_session_stays_detached(monkeypatch):
         server._sessions.pop("orphan-sid", None)
 
 
+def test_prompt_cancel_is_terminal_first_writer_wins_for_late_terminal_response():
+    rid = "terminal-race"
+    event = threading.Event()
+    with server._prompt_lock:
+        server._pending[rid] = ("terminal-race-sid", event)
+        server._pending_prompt_payloads[rid] = ("terminal.read.request", {})
+        server._answers.pop(rid, None)
+    server._clear_pending("terminal-race-sid")
+    response = server._respond("rpc-response", {"request_id": rid, "content": "late bytes"}, "content")
+    assert response["result"] == {"status": "ok"}
+    with server._prompt_lock:
+        assert server._answers[rid] == ""
+        server._pending.pop(rid, None)
+        server._pending_prompt_payloads.pop(rid, None)
+        server._answers.pop(rid, None)
+
+
+def test_session_pending_kind_waits_for_prompt_registry_lock():
+    rid = "pending-lock"
+    event = threading.Event()
+    entered = threading.Event()
+    finished = threading.Event()
+    with server._prompt_lock:
+        server._pending[rid] = ("pending-lock-sid", event)
+        server._pending_prompt_payloads[rid] = ("clarify.request", {})
+        def inspect():
+            entered.set()
+            assert server._session_pending_kind("pending-lock-sid") == "clarify"
+            finished.set()
+        thread = threading.Thread(target=inspect)
+        thread.start()
+        assert entered.wait(timeout=1.0)
+        assert not finished.is_set()
+    thread.join(timeout=1.0)
+    try:
+        assert not thread.is_alive()
+        assert finished.is_set()
+    finally:
+        with server._prompt_lock:
+            server._pending.pop(rid, None)
+            server._pending_prompt_payloads.pop(rid, None)
+
+
+@pytest.mark.parametrize("event, expected_kind", [("clarify.request", "clarify"), ("secret.request", "secret"), ("sudo.request", "sudo"), ("terminal.read.request", "terminal.read")])
+def test_session_pending_kind_supports_all_blocking_prompt_bridges(event, expected_kind):
+    rid = f"kind-{expected_kind}"
+    with server._prompt_lock:
+        server._pending[rid] = ("prompt-kind-sid", threading.Event())
+        server._pending_prompt_payloads[rid] = (event, {})
+    try:
+        assert server._session_pending_kind("prompt-kind-sid") == expected_kind
+    finally:
+        with server._prompt_lock:
+            server._pending.pop(rid, None)
+            server._pending_prompt_payloads.pop(rid, None)
+
+
+def test_ws_orphan_reap_reconnect_during_grace_preserves_pending_prompt(monkeypatch):
+    callbacks = []
+    registered = threading.Event()
+    result = []
+    class _Timer:
+        def __init__(self, _delay, callback): callbacks.append(callback)
+        def start(self): return None
+    sid = "reconnect-clarify"
+    server._sessions[sid] = _session(transport=server._detached_ws_transport, running=True)
+    monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
+    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "_emit", lambda *_args, **_kwargs: registered.set())
+    waiter = threading.Thread(target=lambda: result.append(server._block("clarify.request", sid, {"question": "Choose?"}, timeout=5.0)))
+    waiter.start()
+    assert registered.wait(timeout=1.0)
+    try:
+        server._schedule_ws_orphan_reap(sid)
+        server._sessions[sid]["transport"] = object()
+        callbacks.pop(0)()
+        assert waiter.is_alive()
+        with server._prompt_lock:
+            rid = next(rid for rid, (owner, _ev) in server._pending.items() if owner == sid)
+        server._respond("rpc-response", {"request_id": rid, "answer": "A"}, "answer")
+        waiter.join(timeout=1.0)
+        assert result == ["A"]
+    finally:
+        server._clear_pending(sid)
+        waiter.join(timeout=1.0)
+        server._sessions.pop(sid, None)
+
+
 def test_ws_orphan_reap_cancels_pending_clarify_and_reschedules(monkeypatch):
     """A detached clarify cannot keep a running turn parked past WS grace."""
     callbacks = []
