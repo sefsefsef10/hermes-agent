@@ -266,6 +266,67 @@ def test_request_close_terminal_invokes_sink_without_killing(registry):
     assert s.id in registry._running
 
 
+def test_watcher_enqueue_and_drain_are_lossless_under_concurrency(registry):
+    total = 2000
+    drained = []
+
+    def producer():
+        for i in range(total):
+            registry.enqueue_watcher({"session_id": f"proc_{i}"})
+
+    thread = threading.Thread(target=producer)
+    thread.start()
+    while thread.is_alive():
+        drained.extend(registry.drain_pending_watchers())
+    thread.join()
+    drained.extend(registry.drain_pending_watchers())
+
+    assert len(drained) == total
+    assert {item["session_id"] for item in drained} == {
+        f"proc_{i}" for i in range(total)
+    }
+
+
+def test_pty_reader_start_failure_cleans_child_without_pipe_fallback(registry, monkeypatch):
+    import types
+    import tools.process_registry as module
+
+    class FakePty:
+        pid = 4242
+        def __init__(self):
+            self.killed = 0
+            self.waited = 0
+        def kill(self):
+            self.killed += 1
+        def wait(self):
+            self.waited += 1
+
+    pty = FakePty()
+    class FakePtyClass:
+        @staticmethod
+        def spawn(*args, **kwargs):
+            return pty
+    class FailingThread:
+        def __init__(self, *args, **kwargs):
+            pass
+        def start(self):
+            raise RuntimeError("reader start failed")
+
+    ptyprocess_module = types.ModuleType("ptyprocess")
+    ptyprocess_module.PtyProcess = FakePtyClass
+    monkeypatch.setitem(sys.modules, "ptyprocess", ptyprocess_module)
+    monkeypatch.setattr(module, "_IS_WINDOWS", False)
+    monkeypatch.setattr(module.threading, "Thread", FailingThread)
+    monkeypatch.setattr(module, "_safe_host_start_time", lambda *a: None, raising=False)
+
+    with pytest.raises(RuntimeError, match="reader start failed"):
+        registry.spawn_local("printf duplicate-check", use_pty=True)
+
+    assert pty.killed == 1
+    assert pty.waited == 1
+    assert not registry._running
+
+
 def test_reader_loop_streams_incremental_chunks_from_read1(registry, monkeypatch):
     """Local reader must emit live chunks, not one EOF burst.
 

@@ -3308,7 +3308,7 @@ def terminal_tool(
                 if notify_on_complete and background:
                     result_data["notify_on_complete"] = True
                     if proc_session.watcher_platform:
-                        process_registry.pending_watchers.append({
+                        process_registry.enqueue_watcher({
                             "session_id": proc_session.id,
                             "check_interval": 5,
                             "session_key": session_key,

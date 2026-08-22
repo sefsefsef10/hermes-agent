@@ -446,6 +446,7 @@ class ProcessRegistry:
 
         # Side-channel for check_interval watchers (gateway reads after agent run)
         self.pending_watchers: List[Dict[str, Any]] = []
+        self._watcher_lock = threading.Lock()
 
         # Notification queue — unified queue for all background process events.
         # Completion notifications (notify_on_complete) and watch pattern matches
@@ -494,6 +495,27 @@ class ProcessRegistry:
         # terminal tab. Distinct from kill — the process keeps running; only the
         # UI view is dropped (the user can reopen it from the status stack).
         self.on_close = None
+
+    def enqueue_watcher(self, watcher: Dict[str, Any]) -> None:
+        """Publish a watcher under the same lock used by drain_pending_watchers.
+
+        Gateway drains can yield while starting watcher tasks.  Keeping the
+        shared list behind one lock makes enqueue-vs-drain a true ownership
+        transfer instead of relying on list reassignment being race-safe.
+        """
+        with self._watcher_lock:
+            self.pending_watchers.append(watcher)
+
+    def drain_pending_watchers(self) -> List[Dict[str, Any]]:
+        """Atomically detach the current watcher batch."""
+        with self._watcher_lock:
+            watchers = self.pending_watchers
+            self.pending_watchers = []
+            return watchers
+
+    def has_pending_watchers(self) -> bool:
+        with self._watcher_lock:
+            return bool(self.pending_watchers)
 
     @staticmethod
     def _clean_shell_noise(text: str) -> str:
@@ -1092,21 +1114,52 @@ class ProcessRegistry:
                 # Store the pty handle on the session for read/write
                 session._pty = pty_proc
 
-                # PTY reader thread
-                reader = threading.Thread(
-                    target=self._pty_reader_loop,
-                    args=(session,),
-                    daemon=True,
-                    name=f"proc-pty-reader-{session.id}",
-                )
-                session._reader_thread = reader
-                self._commit_running(session)
-                reader.start()
+                try:
+                    # Construct, register, and start as one cleanup-protected
+                    # seam.  Checkpoint failure and Thread() failure both occur
+                    # after the child exists and must reap it before returning.
+                    reader = threading.Thread(
+                        target=self._pty_reader_loop,
+                        args=(session,),
+                        daemon=True,
+                        name=f"proc-pty-reader-{session.id}",
+                    )
+                    session._reader_thread = reader
+                    self._commit_running(session)
+                    reader.start()
+                except Exception:
+                    # The PTY child has already started.  Never fall through to
+                    # pipe mode: doing so would execute the command twice.
+                    with self._lock:
+                        self._running.pop(session.id, None)
+                    try:
+                        if pty_scope_attempted and session.systemd_unit:
+                            _stop_systemd_unit(session.systemd_unit)
+                        else:
+                            for method in ("terminate", "kill"):
+                                fn = getattr(pty_proc, method, None)
+                                if callable(fn):
+                                    try:
+                                        fn()
+                                    except Exception:
+                                        pass
+                                    break
+                    finally:
+                        try:
+                            pty_proc.wait()
+                        except Exception:
+                            pass
+                    raise
                 return session
 
             except ImportError:
                 logger.warning("ptyprocess not installed, falling back to pipe mode")
             except Exception as e:
+                # A failure after PtyProcess.spawn() means the command exists.
+                # Cleanup is handled above for reader setup; do not launch a
+                # second copy through pipe fallback.
+                if "pty_proc" in locals():
+                    raise
                 logger.warning("PTY spawn failed (%s), falling back to pipe mode", e)
                 if pty_scope_attempted and session.systemd_unit:
                     if not _stop_systemd_unit(session.systemd_unit):
@@ -2727,7 +2780,7 @@ class ProcessRegistry:
 
             # Re-enqueue watcher so gateway can resume notifications
             if session.watcher_interval > 0:
-                self.pending_watchers.append({
+                self.enqueue_watcher({
                     "session_id": session.id,
                     "check_interval": session.watcher_interval,
                     "session_key": session.session_key,
