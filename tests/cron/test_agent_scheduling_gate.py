@@ -6,9 +6,9 @@ loop-prevention policy. The ``cron.allow_agent_scheduling`` gate (config.yaml,
 default off) makes that denial opt-out-able:
 
   - gate off / absent: byte-exact current behavior — ``cronjob`` denied.
-  - gate on: ``cronjob`` dropped from the base denylist; ``messaging`` and
-    ``clarify`` (interactivity constraints) are ALWAYS denied regardless of
-    the gate.
+  - gate on: ``cronjob`` dropped from the base denylist; ``messaging``,
+    ``clarify`` (interactivity constraints), and ``memory`` (durable-state
+    isolation) are ALWAYS denied regardless of the gate.
   - user-level ``agent.disabled_toolsets`` still layers on top, so a user who
     denies ``cronjob`` globally keeps it denied even with the gate on
     (per-job enabled_toolsets can never widen past the config denylist).
@@ -20,27 +20,26 @@ from cron.scheduler import _resolve_cron_disabled_toolsets
 
 
 # The toolsets that must be denied in cron context no matter what the
-# agent-scheduling gate says: messaging/clarify are interactive-only.
-# ``memory`` is intentionally NOT here — cron agents get memory like any
-# other agent run.
-ALWAYS_DISABLED = ["messaging", "clarify"]
+# agent-scheduling gate says: messaging/clarify are interactive-only and
+# memory is isolated from scheduled runs.
+ALWAYS_DISABLED = ["messaging", "clarify", "memory"]
 
 
 class TestGateOffDefault:
     def test_empty_config_denies_cronjob(self):
         assert _resolve_cron_disabled_toolsets({}) == [
-            "cronjob", "messaging", "clarify",
+            "cronjob", "messaging", "clarify", "memory",
         ]
 
     def test_none_config_denies_cronjob(self):
         assert _resolve_cron_disabled_toolsets(None) == [
-            "cronjob", "messaging", "clarify",
+            "cronjob", "messaging", "clarify", "memory",
         ]
 
     def test_cron_section_present_but_gate_absent(self):
         cfg = {"cron": {"preflight": True}}
         assert _resolve_cron_disabled_toolsets(cfg) == [
-            "cronjob", "messaging", "clarify",
+            "cronjob", "messaging", "clarify", "memory",
         ]
 
     def test_explicit_false_matches_default(self):
@@ -67,11 +66,9 @@ class TestGateOn:
         for name in ALWAYS_DISABLED:
             assert name in disabled
 
-    def test_memory_not_denied(self):
-        # Cron agents run with memory enabled like any other agent run
-        # (skip_memory=False); the toolset must not be policy-denied.
+    def test_memory_denial_survives_the_gate(self):
         for cfg in ({}, {"cron": {"allow_agent_scheduling": True}}):
-            assert "memory" not in _resolve_cron_disabled_toolsets(cfg)
+            assert "memory" in _resolve_cron_disabled_toolsets(cfg)
 
     def test_user_denylist_wins_over_gate(self):
         # A user who denies cronjob in agent.disabled_toolsets keeps it
@@ -101,11 +98,9 @@ class TestUserLayerUnchanged:
         # No duplicate when the user names an already-denied toolset.
         assert disabled.count("cronjob") == 1
 
-    def test_user_can_still_deny_memory_for_cron(self):
-        # Memory is no longer policy-denied, but a user-level denylist
-        # entry still applies to cron runs.
+    def test_user_memory_denial_does_not_duplicate_policy_entry(self):
         cfg = {"agent": {"disabled_toolsets": ["memory"]}}
-        assert "memory" in _resolve_cron_disabled_toolsets(cfg)
+        assert _resolve_cron_disabled_toolsets(cfg).count("memory") == 1
 
     def test_blank_and_whitespace_entries_ignored(self):
         cfg = {
