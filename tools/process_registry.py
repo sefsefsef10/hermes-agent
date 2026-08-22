@@ -971,6 +971,18 @@ class ProcessRegistry:
                 logger.debug("Could not resolve environment temp dir: %s", exc)
         return "/tmp"
 
+    def _commit_running(self, session: ProcessSession) -> None:
+        """Insert into ``_running`` and checkpoint before any reader/poller starts.
+
+        ``_move_to_finished`` only enqueues ``notify_on_complete`` when the
+        session was actually in ``_running``. Registering first closes the race
+        where a short-lived child exits before the insert.
+        """
+        with self._lock:
+            self._prune_if_needed()
+            self._running[session.id] = session
+        self._write_checkpoint()
+
     def spawn_local(
         self,
         command: str,
@@ -979,11 +991,25 @@ class ProcessRegistry:
         session_key: str = "",
         env_vars: dict = None,
         use_pty: bool = False,
+        *,
+        notify_on_complete: bool = False,
+        watch_patterns: Optional[List[str]] = None,
+        watcher_platform: str = "",
+        watcher_chat_id: str = "",
+        watcher_user_id: str = "",
+        watcher_user_name: str = "",
+        watcher_thread_id: str = "",
+        watcher_message_id: str = "",
+        watcher_interval: int = 0,
+        parent_session_id: str = "",
     ) -> ProcessSession:
         """
         Spawn a background process locally.
 
         Only for TERMINAL_ENV=local. Other backends use spawn_via_env().
+
+        Notification metadata is applied at ProcessSession construction so a
+        child that exits before spawn returns still notifies exactly once.
 
         Args:
             use_pty: If True, use a pseudo-terminal via ptyprocess for interactive
@@ -1006,6 +1032,16 @@ class ProcessRegistry:
             session_key=session_key,
             cwd=_resolve_safe_cwd(cwd or os.getcwd()),
             started_at=time.time(),
+            notify_on_complete=bool(notify_on_complete),
+            watch_patterns=list(watch_patterns) if watch_patterns else [],
+            watcher_platform=watcher_platform or "",
+            watcher_chat_id=watcher_chat_id or "",
+            watcher_user_id=watcher_user_id or "",
+            watcher_user_name=watcher_user_name or "",
+            watcher_thread_id=watcher_thread_id or "",
+            watcher_message_id=watcher_message_id or "",
+            watcher_interval=int(watcher_interval or 0),
+            parent_session_id=parent_session_id or "",
         )
 
         pty_scope_attempted = False
@@ -1064,13 +1100,8 @@ class ProcessRegistry:
                     name=f"proc-pty-reader-{session.id}",
                 )
                 session._reader_thread = reader
+                self._commit_running(session)
                 reader.start()
-
-                with self._lock:
-                    self._prune_if_needed()
-                    self._running[session.id] = session
-
-                self._write_checkpoint()
                 return session
 
             except ImportError:
@@ -1162,7 +1193,9 @@ class ProcessRegistry:
         session.host_start_time = self._safe_host_start_time(session.pid)
 
         try:
-            # Start output reader thread
+            # Create the reader before registering so Thread() failure cannot
+            # leave an un-reaped child in ``_running``. Register + checkpoint
+            # before start() so a short-lived child cannot finish first.
             reader = threading.Thread(
                 target=self._reader_loop,
                 args=(session,),
@@ -1170,14 +1203,11 @@ class ProcessRegistry:
                 name=f"proc-reader-{session.id}",
             )
             session._reader_thread = reader
+            self._commit_running(session)
             reader.start()
-
-            with self._lock:
-                self._prune_if_needed()
-                self._running[session.id] = session
-
-            self._write_checkpoint()
         except Exception:
+            with self._lock:
+                self._running.pop(session.id, None)
             # Post-Popen setup failed — kill the orphaned subprocess (and any
             # descendants spawned via setsid) before re-raising so they do not
             # leak as untracked background processes.
@@ -1217,6 +1247,17 @@ class ProcessRegistry:
         task_id: str = "",
         session_key: str = "",
         timeout: int = 10,
+        *,
+        notify_on_complete: bool = False,
+        watch_patterns: Optional[List[str]] = None,
+        watcher_platform: str = "",
+        watcher_chat_id: str = "",
+        watcher_user_id: str = "",
+        watcher_user_name: str = "",
+        watcher_thread_id: str = "",
+        watcher_message_id: str = "",
+        watcher_interval: int = 0,
+        parent_session_id: str = "",
     ) -> ProcessSession:
         """
         Spawn a background process through a non-local environment backend.
@@ -1238,6 +1279,16 @@ class ProcessRegistry:
             started_at=time.time(),
             env_ref=env,
             pid_scope="sandbox",
+            notify_on_complete=bool(notify_on_complete),
+            watch_patterns=list(watch_patterns) if watch_patterns else [],
+            watcher_platform=watcher_platform or "",
+            watcher_chat_id=watcher_chat_id or "",
+            watcher_user_id=watcher_user_id or "",
+            watcher_user_name=watcher_user_name or "",
+            watcher_thread_id=watcher_thread_id or "",
+            watcher_message_id=watcher_message_id or "",
+            watcher_interval=int(watcher_interval or 0),
+            parent_session_id=parent_session_id or "",
         )
 
         # Run the command in the sandbox with output capture
@@ -1297,15 +1348,11 @@ class ProcessRegistry:
                 name=f"proc-poller-{session.id}",
             )
             session._reader_thread = reader
+            self._commit_running(session)
             reader.start()
-
-        with self._lock:
-            self._prune_if_needed()
-            if not session.exited:
-                self._running[session.id] = session
-
-        if not session.exited:
-            self._write_checkpoint()
+        else:
+            with self._lock:
+                self._prune_if_needed()
 
         return session
 

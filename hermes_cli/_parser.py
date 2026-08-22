@@ -512,7 +512,13 @@ def build_top_level_parser():
     chat_parser.add_argument(
         "--source",
         default=None,
-        help="Session source tag for filtering (default: cli). Use 'tool' for third-party integrations that should not appear in user session lists.",
+        help=(
+            "Session source tag for filtering (default: cli). "
+            "Use 'tool' only for third-party integrations that should not "
+            "appear in user session lists. User-recoverable durable specialist "
+            "profile sessions must use the default (cli) or another visible "
+            "source, not tool."
+        ),
     )
     _inherited_flag(
         chat_parser,

@@ -435,3 +435,223 @@ def test_non_ci_background_command_does_not_emit_homebrew_hint(monkeypatch, tmp_
     assert "hint" not in result, (
         f"Non-CI command using awk must not be flagged as homebrew CI poller, got: {result.get('hint')!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Spawn-time notification metadata (child-exit-at-seam)
+#
+# terminal_tool used to spawn the child and only afterwards stamp
+# notify_on_complete / watcher routing onto the ProcessSession. Combined
+# with process_registry starting the reader before inserting into
+# _running, a short-lived child could exit with zero completion events
+# and a checkpoint that never recorded the notification flags.
+# ---------------------------------------------------------------------------
+
+
+class _ImmediateThread:
+    def __init__(self, target=None, args=(), kwargs=None, daemon=None, name=None):
+        self._target = target
+        self._args = args
+        self._kwargs = kwargs or {}
+        self.daemon = daemon
+        self.name = name
+
+    def start(self):
+        if self._target is not None:
+            self._target(*self._args, **self._kwargs)
+
+    def is_alive(self):
+        return False
+
+    def join(self, timeout=None):
+        return None
+
+
+def _already_exited_popen(*_args, **_kwargs):
+    stdout = MagicMock(spec=["read", "fileno", "buffer"])
+    stdout.buffer = None
+    stdout.read.side_effect = ["done\n", ""]
+    stdout.fileno.side_effect = OSError("no fd")
+    proc = MagicMock()
+    proc.pid = 5252
+    proc.stdout = stdout
+    proc.stdin = MagicMock()
+    proc.poll.return_value = 0
+    proc.returncode = 0
+    proc.wait.return_value = 0
+    return proc
+
+
+def _terminal_bg_env(monkeypatch, tmp_path, registry):
+    import tools.terminal_tool as terminal_tool_module
+    from tools import process_registry as process_registry_module
+    from types import SimpleNamespace
+
+    config = _silent_bg_base_config(tmp_path)
+    dummy_env = SimpleNamespace(env={})
+    monkeypatch.setattr(terminal_tool_module, "_get_env_config", lambda: config)
+    monkeypatch.setattr(terminal_tool_module, "_start_cleanup_thread", lambda: None)
+    monkeypatch.setattr(
+        terminal_tool_module,
+        "_check_all_guards",
+        lambda *_args, **_kwargs: {"approved": True},
+    )
+    monkeypatch.setattr(process_registry_module, "process_registry", registry)
+    monkeypatch.setitem(terminal_tool_module._active_environments, "default", dummy_env)
+    monkeypatch.setitem(terminal_tool_module._last_activity, "default", 0.0)
+    return terminal_tool_module
+
+
+def test_notify_survives_child_exit_during_spawn(monkeypatch, tmp_path):
+    """Force the child to finish at the spawn seam; exactly one completion
+    must fire and the in-flight checkpoint must already include notify
+    metadata + gateway routing fields."""
+    import tools.process_registry as process_registry_module
+    from gateway.session_context import clear_session_vars, set_session_vars
+
+    registry = ProcessRegistry()
+    checkpoints = []
+
+    def capturing_checkpoint(*_a, **_kw):
+        checkpoints.append({
+            sid: {
+                "notify_on_complete": s.notify_on_complete,
+                "watcher_platform": s.watcher_platform,
+                "watcher_chat_id": s.watcher_chat_id,
+                "parent_session_id": s.parent_session_id,
+                "exited": s.exited,
+            }
+            for sid, s in registry._running.items()
+        })
+
+    tt = _terminal_bg_env(monkeypatch, tmp_path, registry)
+    tokens = set_session_vars(
+        platform="telegram",
+        chat_id="chat-1",
+        thread_id="thread-1",
+        user_id="user-1",
+        user_name="alice",
+        message_id="msg-1",
+        session_id="sess-parent",
+        session_key="agent:main:telegram:dm:chat-1",
+    )
+    try:
+        with patch("tools.process_registry._find_shell", return_value="/bin/bash"), \
+             patch("tools.process_registry.subprocess.Popen", side_effect=_already_exited_popen), \
+             patch("tools.process_registry.threading.Thread", _ImmediateThread), \
+             patch.object(registry, "_write_checkpoint", capturing_checkpoint), \
+             patch.object(registry, "_safe_host_start_time", return_value=111):
+            result = json.loads(
+                tt.terminal_tool(
+                    command="echo done",
+                    background=True,
+                    notify_on_complete=True,
+                )
+            )
+    finally:
+        clear_session_vars(tokens)
+        tt._active_environments.pop("default", None)
+        tt._last_activity.pop("default", None)
+
+    assert result.get("notify_on_complete") is True
+    assert result.get("notify_unsupported") is None
+    assert registry.completion_queue.qsize() == 1
+    item = registry.completion_queue.get_nowait()
+    assert item["type"] == "completion"
+    assert item["session_id"] == result["session_id"]
+    assert item["exit_code"] == 0
+    assert registry.completion_queue.empty()
+
+    running_snapshots = [snap for snap in checkpoints if snap]
+    assert running_snapshots
+    meta = next(iter(running_snapshots[0].values()))
+    assert meta["notify_on_complete"] is True
+    assert meta["watcher_platform"] == "telegram"
+    assert meta["watcher_chat_id"] == "chat-1"
+    assert meta["parent_session_id"] == "sess-parent"
+    assert meta["exited"] is False
+
+    pending = [
+        w for w in process_registry_module.process_registry.pending_watchers
+        if w.get("session_id") == result["session_id"]
+    ]
+    assert len(pending) == 1
+    assert pending[0]["notify_on_complete"] is True
+    assert pending[0]["platform"] == "telegram"
+    assert pending[0]["parent_session_id"] == "sess-parent"
+
+
+def test_async_unsupported_does_not_notify_even_if_child_exits_during_spawn(
+    monkeypatch, tmp_path
+):
+    from gateway.session_context import clear_session_vars, set_session_vars
+
+    registry = ProcessRegistry()
+    tt = _terminal_bg_env(monkeypatch, tmp_path, registry)
+    tokens = set_session_vars(
+        platform="api_server",
+        chat_id="s1",
+        session_key="s1",
+        async_delivery=False,
+    )
+    try:
+        with patch("tools.process_registry._find_shell", return_value="/bin/bash"), \
+             patch("tools.process_registry.subprocess.Popen", side_effect=_already_exited_popen), \
+             patch("tools.process_registry.threading.Thread", _ImmediateThread), \
+             patch.object(registry, "_write_checkpoint"), \
+             patch.object(registry, "_safe_host_start_time", return_value=111):
+            result = json.loads(
+                tt.terminal_tool(
+                    command="echo done",
+                    background=True,
+                    notify_on_complete=True,
+                )
+            )
+    finally:
+        clear_session_vars(tokens)
+        tt._active_environments.pop("default", None)
+        tt._last_activity.pop("default", None)
+
+    assert result.get("notify_on_complete") is False
+    assert result.get("notify_unsupported")
+    assert "poll" in result["notify_unsupported"].lower()
+    assert registry.completion_queue.empty()
+    session = registry.get(result["session_id"])
+    assert session is not None
+    assert session.notify_on_complete is False
+
+
+def test_notify_wins_over_watch_at_spawn_seam(monkeypatch, tmp_path):
+    """Mutual exclusion must be resolved before spawn so a child that
+    exits immediately still produces exactly one completion, not a watch
+    match plus a completion."""
+    registry = ProcessRegistry()
+    tt = _terminal_bg_env(monkeypatch, tmp_path, registry)
+    try:
+        with patch("tools.process_registry._find_shell", return_value="/bin/bash"), \
+             patch("tools.process_registry.subprocess.Popen", side_effect=_already_exited_popen), \
+             patch("tools.process_registry.threading.Thread", _ImmediateThread), \
+             patch.object(registry, "_write_checkpoint"), \
+             patch.object(registry, "_safe_host_start_time", return_value=111):
+            result = json.loads(
+                tt.terminal_tool(
+                    command="echo done",
+                    background=True,
+                    notify_on_complete=True,
+                    watch_patterns=["done"],
+                )
+            )
+    finally:
+        tt._active_environments.pop("default", None)
+        tt._last_activity.pop("default", None)
+
+    assert result.get("notify_on_complete") is True
+    assert "watch_patterns_ignored" in result
+    session = registry.get(result["session_id"])
+    assert session.notify_on_complete is True
+    assert session.watch_patterns == []
+    assert registry.completion_queue.qsize() == 1
+    item = registry.completion_queue.get_nowait()
+    assert item["type"] == "completion"
+    assert item["session_id"] == result["session_id"]
+    assert registry.completion_queue.empty()

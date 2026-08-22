@@ -3097,6 +3097,58 @@ def terminal_tool(
                 env_type=env_type,
             )
             try:
+                # Resolve notification semantics and routing before spawn. A
+                # short-lived child may exit before spawn returns, so these
+                # fields must be present when ProcessSession is constructed.
+                requested_notify = bool(notify_on_complete)
+                requested_watch = watch_patterns
+                spawn_notify = requested_notify
+                spawn_patterns = watch_patterns
+                notify_unsupported = None
+                spawn_conflict_note = ""
+                if spawn_notify or spawn_patterns:
+                    from gateway.session_context import (
+                        async_delivery_supported as _async_ok,
+                        get_session_env as _gse,
+                    )
+                    if not _async_ok():
+                        spawn_notify = False
+                        spawn_patterns = None
+                        notify_unsupported = (
+                            "notify_on_complete / watch_patterns are not available in "
+                            "this session — it cannot receive an async completion after "
+                            "the turn ends (a one-shot runner such as `hermes -z`, a "
+                            "cron job, a Kanban worker, or a stateless HTTP endpoint). "
+                            "The process is running in the background; retrieve its result "
+                            "with process(action='poll') or process(action='wait')."
+                        )
+
+                spawn_patterns, spawn_conflict_note = _resolve_notification_flag_conflict(
+                    notify_on_complete=spawn_notify,
+                    watch_patterns=spawn_patterns,
+                    background=True,
+                )
+                notify_on_complete = spawn_notify
+                watch_patterns = spawn_patterns
+                spawn_kwargs = {}
+                if spawn_notify:
+                    spawn_kwargs["notify_on_complete"] = True
+                if spawn_patterns:
+                    spawn_kwargs["watch_patterns"] = list(spawn_patterns)
+                if spawn_notify or spawn_patterns:
+                    platform = _gse("HERMES_SESSION_PLATFORM", "")
+                    if platform:
+                        spawn_kwargs.update({
+                            "watcher_platform": platform,
+                            "watcher_chat_id": _gse("HERMES_SESSION_CHAT_ID", ""),
+                            "watcher_user_id": _gse("HERMES_SESSION_USER_ID", ""),
+                            "watcher_user_name": _gse("HERMES_SESSION_USER_NAME", ""),
+                            "watcher_thread_id": _gse("HERMES_SESSION_THREAD_ID", ""),
+                            "watcher_message_id": _gse("HERMES_SESSION_MESSAGE_ID", ""),
+                            "watcher_interval": 5 if spawn_notify else 0,
+                            "parent_session_id": _gse("HERMES_SESSION_ID", ""),
+                        })
+
                 if env_type == "local":
                     proc_session = process_registry.spawn_local(
                         command=command,
@@ -3105,6 +3157,7 @@ def terminal_tool(
                         session_key=session_key,
                         env_vars=env.env if hasattr(env, 'env') else None,
                         use_pty=effective_pty,
+                        **spawn_kwargs,
                     )
                 else:
                     proc_session = process_registry.spawn_via_env(
@@ -3113,6 +3166,7 @@ def terminal_tool(
                         cwd=effective_cwd,
                         task_id=effective_task_id,
                         session_key=session_key,
+                        **spawn_kwargs,
                     )
 
                 result_data = {
@@ -3142,7 +3196,7 @@ def terminal_tool(
                 # surface the result. Cheap nudge here costs ~one read for
                 # server cases (false positive) and prevents silent
                 # blindness for bounded-task cases (false negative).
-                if background and not notify_on_complete and not watch_patterns:
+                if background and not requested_notify and not requested_watch:
                     result_data["hint"] = (
                         "background=true without notify_on_complete=true means "
                         "this process runs SILENTLY — you will not be told when "
@@ -3235,87 +3289,25 @@ def terminal_tool(
                             else canonical_hint
                         )
 
-                # Populate routing metadata on the session so that
-                # watch-pattern and completion notifications can be
-                # routed back to the correct chat/thread.
-                if background and (notify_on_complete or watch_patterns):
-                    from gateway.session_context import (
-                        async_delivery_supported as _async_ok,
-                        get_session_env as _gse,
+                if notify_unsupported:
+                    result_data["notify_on_complete"] = False
+                    result_data["notify_unsupported"] = notify_unsupported
+                    logger.info(
+                        "background proc %s: async delivery unsupported on this "
+                        "session; notify_on_complete/watch_patterns disabled",
+                        proc_session.id,
                     )
 
-                    # Finite sessions (stateless HTTP requests and one-shot
-                    # Kanban workers) cannot route a completion back to the
-                    # agent after the turn/process ends. Refuse the promise:
-                    # drop the flags and tell the agent to poll.
-                    if not _async_ok():
-                        notify_on_complete = False
-                        watch_patterns = None
-                        result_data["notify_on_complete"] = False
-                        result_data["notify_unsupported"] = (
-                            "notify_on_complete / watch_patterns are not available in "
-                            "this session — it cannot receive an async completion after "
-                            "the turn ends (a one-shot runner such as `hermes -z`, a "
-                            "cron job, a Kanban worker, or a stateless HTTP endpoint). "
-                            "The process is "
-                            "running in the background; retrieve its result with "
-                            "process(action='poll') or process(action='wait')."
-                        )
-                        logger.info(
-                            "background proc %s: async delivery unsupported on this "
-                            "session; notify_on_complete/watch_patterns disabled",
-                            proc_session.id,
-                        )
-                    else:
-                        _gw_platform = _gse("HERMES_SESSION_PLATFORM", "")
-                        if _gw_platform:
-                            _gw_chat_id = _gse("HERMES_SESSION_CHAT_ID", "")
-                            _gw_thread_id = _gse("HERMES_SESSION_THREAD_ID", "")
-                            _gw_user_id = _gse("HERMES_SESSION_USER_ID", "")
-                            _gw_user_name = _gse("HERMES_SESSION_USER_NAME", "")
-                            _gw_message_id = _gse("HERMES_SESSION_MESSAGE_ID", "")
-                            proc_session.watcher_platform = _gw_platform
-                            proc_session.watcher_chat_id = _gw_chat_id
-                            proc_session.watcher_user_id = _gw_user_id
-                            proc_session.watcher_user_name = _gw_user_name
-                            proc_session.watcher_thread_id = _gw_thread_id
-                            proc_session.watcher_message_id = _gw_message_id
-                            # Stamp the spawning conversation's session-db id
-                            # so the gateway's completion pre-flight
-                            # (_classify_completion_target) can drop the
-                            # notification when the user closes this session
-                            # (/new) before the process finishes, instead of
-                            # injecting it into the chat's NEW session.
-                            proc_session.parent_session_id = _gse(
-                                "HERMES_SESSION_ID", ""
-                            )
+                if spawn_conflict_note:
+                    logger.warning("background proc %s: %s", proc_session.id, spawn_conflict_note)
+                    result_data["watch_patterns_ignored"] = spawn_conflict_note
 
-                # Mutual exclusion: if both notify_on_complete and watch_patterns
-                # are set, drop watch_patterns. The combination produces duplicate
-                # notifications (one per match + one on exit) that deliver
-                # asynchronously and can spam the user long after the process ends.
-                # notify_on_complete is the more useful signal for "let me know
-                # when the task finishes"; watch_patterns should be reserved for
-                # standalone mid-process signals on long-lived processes.
-                watch_patterns, conflict_note = _resolve_notification_flag_conflict(
-                    notify_on_complete=bool(notify_on_complete),
-                    watch_patterns=watch_patterns,
-                    background=bool(background),
-                )
-                if conflict_note:
-                    logger.warning("background proc %s: %s", proc_session.id, conflict_note)
-                    result_data["watch_patterns_ignored"] = conflict_note
-
-                # Mark for agent notification on completion
+                # Gateway watcher registration. Session flags were already
+                # applied at spawn; this only publishes the side-channel the
+                # gateway drains after the turn.
                 if notify_on_complete and background:
-                    proc_session.notify_on_complete = True
                     result_data["notify_on_complete"] = True
-
-                    # In gateway mode, auto-register a fast watcher so the
-                    # gateway can detect completion and trigger a new agent
-                    # turn.  CLI mode uses the completion_queue directly.
                     if proc_session.watcher_platform:
-                        proc_session.watcher_interval = 5
                         process_registry.pending_watchers.append({
                             "session_id": proc_session.id,
                             "check_interval": 5,
@@ -3330,10 +3322,8 @@ def terminal_tool(
                             "parent_session_id": proc_session.parent_session_id,
                         })
 
-                # Set watch patterns for output monitoring
                 if watch_patterns and background:
-                    proc_session.watch_patterns = list(watch_patterns)
-                    result_data["watch_patterns"] = proc_session.watch_patterns
+                    result_data["watch_patterns"] = list(proc_session.watch_patterns)
 
                 return json.dumps(result_data, ensure_ascii=False)
             except Exception as e:

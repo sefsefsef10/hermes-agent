@@ -2413,3 +2413,205 @@ class TestGetByPrefix:
         result = registry.poll("4dae56ca")
         assert result["session_id"] == "proc_4dae56ca81f6"
         assert result["status"] == "running"
+
+
+# =========================================================================
+# Spawn races: reader/poller vs _running insert + notify metadata
+# =========================================================================
+
+
+class _ImmediateThread:
+    """Run the target on start() so a short-lived child can finish at the
+    spawn/register seam instead of racing on wall-clock timing."""
+
+    def __init__(self, target=None, args=(), kwargs=None, daemon=None, name=None):
+        self._target = target
+        self._args = args
+        self._kwargs = kwargs or {}
+        self.daemon = daemon
+        self.name = name
+
+    def start(self):
+        if self._target is not None:
+            self._target(*self._args, **self._kwargs)
+
+    def is_alive(self):
+        return False
+
+    def join(self, timeout=None):
+        return None
+
+
+def _already_exited_popen(*_args, **_kwargs):
+    """A Popen-like child that has already exited and whose stdout is EOF."""
+    stdout = MagicMock(spec=["read", "fileno", "buffer"])
+    stdout.buffer = None
+    stdout.read.return_value = ""
+    stdout.fileno.side_effect = OSError("no fd")
+    proc = MagicMock()
+    proc.pid = 4242
+    proc.stdout = stdout
+    proc.stdin = MagicMock()
+    proc.poll.return_value = 0
+    proc.returncode = 0
+    proc.wait.return_value = 0
+    return proc
+
+
+def _already_exited_pty():
+    pty = MagicMock()
+    pty.pid = 4243
+    pty.isalive.return_value = False
+    pty.read.side_effect = EOFError
+    pty.wait.return_value = None
+    pty.exitstatus = 0
+    return pty
+
+
+class _InstantExitEnv:
+    """Sandbox backend whose wrapper reports a PID, then the poller sees exit."""
+
+    def execute(self, command, **_kwargs):
+        if "nohup" in command or "mkdir -p" in command:
+            return {"output": "4244\n", "returncode": 0}
+        if "kill -0" in command:
+            return {"output": "1\n", "returncode": 0}
+        if ".exit" in command:
+            return {"output": "0\n", "returncode": 0}
+        if ".log" in command:
+            return {"output": "done\n", "returncode": 0}
+        return {"output": "4244\n", "returncode": 0}
+
+
+def _assert_single_completion(registry, session):
+    assert session.exited is True
+    assert session.id not in registry._running
+    assert session.id in registry._finished
+    assert registry.completion_queue.qsize() == 1
+    item = registry.completion_queue.get_nowait()
+    assert item["type"] == "completion"
+    assert item["session_id"] == session.id
+    assert item["exit_code"] == 0
+    assert registry.completion_queue.empty()
+
+
+class TestSpawnRegistersBeforeReaderCanFinish:
+    """A child that exits at the spawn seam must still emit exactly one
+    notify_on_complete event, and the in-flight checkpoint must already
+    carry notification metadata.
+
+    Two coupled races:
+      1. local/PTY/env readers used to start before the session was inserted
+         into ``_running``, so ``_move_to_finished`` saw ``was_running=False``
+         and dropped the completion.
+      2. ``notify_on_complete`` used to be stamped after spawn returned, so
+         even a correctly ordered reader finished with the flag still False.
+    """
+
+    def _spawn_local_at_seam(self, registry, tmp_path, **spawn_kwargs):
+        checkpoints = []
+
+        def capturing_checkpoint(*_a, **_kw):
+            checkpoints.append({
+                sid: {
+                    "notify_on_complete": s.notify_on_complete,
+                    "watch_patterns": list(s.watch_patterns),
+                    "watcher_platform": s.watcher_platform,
+                    "parent_session_id": s.parent_session_id,
+                    "exited": s.exited,
+                }
+                for sid, s in registry._running.items()
+            })
+
+        with patch("tools.process_registry._find_shell", return_value="/bin/bash"), \
+             patch("tools.process_registry.subprocess.Popen", side_effect=_already_exited_popen), \
+             patch("tools.process_registry.threading.Thread", _ImmediateThread), \
+             patch.object(registry, "_write_checkpoint", capturing_checkpoint), \
+             patch.object(registry, "_safe_host_start_time", return_value=111):
+            session = registry.spawn_local(
+                "echo done",
+                cwd=str(tmp_path),
+                **spawn_kwargs,
+            )
+        return session, checkpoints
+
+    def test_local_instant_exit_fires_one_completion(self, registry, tmp_path):
+        session, checkpoints = self._spawn_local_at_seam(
+            registry,
+            tmp_path,
+            notify_on_complete=True,
+            watcher_platform="telegram",
+            parent_session_id="sess-parent",
+        )
+        _assert_single_completion(registry, session)
+        running_snapshots = [snap for snap in checkpoints if snap]
+        assert running_snapshots, "session must be in _running before the reader finishes"
+        meta = next(iter(running_snapshots[0].values()))
+        assert meta["notify_on_complete"] is True
+        assert meta["watcher_platform"] == "telegram"
+        assert meta["parent_session_id"] == "sess-parent"
+        assert meta["exited"] is False
+
+    def test_pty_instant_exit_fires_one_completion(self, registry, tmp_path):
+        fake_pty = _already_exited_pty()
+        fake_cls = MagicMock()
+        fake_cls.spawn.return_value = fake_pty
+        fake_mod = MagicMock()
+        fake_mod.PtyProcess = fake_cls
+        checkpoints = []
+
+        def capturing_checkpoint(*_a, **_kw):
+            checkpoints.append({
+                sid: s.notify_on_complete
+                for sid, s in registry._running.items()
+                if not s.exited
+            })
+
+        with patch.dict(sys.modules, {"winpty": fake_mod, "ptyprocess": fake_mod}), \
+             patch("tools.process_registry._find_shell", return_value="/bin/bash"), \
+             patch("tools.process_registry.subprocess.Popen", side_effect=_already_exited_popen), \
+             patch("tools.process_registry.threading.Thread", _ImmediateThread), \
+             patch.object(registry, "_write_checkpoint", capturing_checkpoint), \
+             patch.object(registry, "_safe_host_start_time", return_value=111):
+            session = registry.spawn_local(
+                "echo done",
+                cwd=str(tmp_path),
+                use_pty=True,
+                notify_on_complete=True,
+            )
+
+        assert fake_cls.spawn.called, "PTY spawn path was not used"
+        _assert_single_completion(registry, session)
+        assert any(session.id in snap for snap in checkpoints)
+
+    def test_env_instant_exit_fires_one_completion(self, registry):
+        checkpoints = []
+
+        def capturing_checkpoint(*_a, **_kw):
+            checkpoints.append({
+                sid: s.notify_on_complete
+                for sid, s in registry._running.items()
+                if not s.exited
+            })
+
+        with patch("tools.process_registry.threading.Thread", _ImmediateThread), \
+             patch("tools.process_registry.time.sleep", return_value=None), \
+             patch.object(registry, "_write_checkpoint", capturing_checkpoint):
+            session = registry.spawn_via_env(
+                _InstantExitEnv(),
+                "echo done",
+                notify_on_complete=True,
+            )
+
+        _assert_single_completion(registry, session)
+        assert any(session.id in snap for snap in checkpoints)
+
+    def test_watch_without_notify_does_not_enqueue_completion(self, registry, tmp_path):
+        session, _checkpoints = self._spawn_local_at_seam(
+            registry,
+            tmp_path,
+            watch_patterns=["READY"],
+        )
+        assert session.exited is True
+        assert session.watch_patterns == ["READY"]
+        assert registry.completion_queue.empty()
