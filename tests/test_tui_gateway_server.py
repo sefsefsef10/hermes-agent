@@ -4615,6 +4615,65 @@ def test_ws_orphan_reap_closes_worker_when_session_stays_detached(monkeypatch):
         server._sessions.pop("orphan-sid", None)
 
 
+def test_ws_orphan_reap_cancels_pending_clarify_and_reschedules(monkeypatch):
+    """A detached clarify cannot keep a running turn parked past WS grace."""
+    callbacks = []
+    result = []
+
+    class _Timer:
+        def __init__(self, _delay, callback):
+            callbacks.append(callback)
+            self.daemon = False
+
+        def start(self):
+            return None
+
+    sid = "orphaned-clarify"
+    server._sessions[sid] = _session(
+        transport=server._detached_ws_transport,
+        running=True,
+    )
+    monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
+    monkeypatch.setattr(server.threading, "Timer", _Timer)
+
+    waiter = threading.Thread(
+        target=lambda: result.append(
+            server._block(
+                "clarify.request",
+                sid,
+                {"question": "Choose?", "choices": ["A", "B"]},
+                timeout=5.0,
+            )
+        )
+    )
+    waiter.start()
+    deadline = time.time() + 1.0
+    while time.time() < deadline:
+        with server._prompt_lock:
+            if any(owner_sid == sid for owner_sid, _event in server._pending.values()):
+                break
+        time.sleep(0.005)
+
+    try:
+        server._schedule_ws_orphan_reap(sid)
+        callbacks.pop(0)()
+        waiter.join(timeout=1.0)
+
+        assert not waiter.is_alive(), "orphaned clarify remained blocked after grace"
+        assert result == [""]
+        assert len(callbacks) == 1, "running turn must be rechecked after it unwinds"
+        with server._prompt_lock:
+            assert not any(owner_sid == sid for owner_sid, _event in server._pending.values())
+    finally:
+        with server._prompt_lock:
+            for request_id, (owner_sid, event) in list(server._pending.items()):
+                if owner_sid == sid:
+                    server._answers[request_id] = "cleanup"
+                    event.set()
+        waiter.join(timeout=1.0)
+        server._sessions.pop(sid, None)
+
+
 def test_ws_orphan_reap_releases_resume_lock_before_slow_teardown(monkeypatch):
     """Grace reaping claims under the lock but finalizes after releasing it."""
     scheduled = {}
