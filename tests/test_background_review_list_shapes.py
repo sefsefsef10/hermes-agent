@@ -138,7 +138,7 @@ def _make_memory_tool_message(operations_field):
     ]
 
 
-class TestRunner:
+class StandaloneRunner:
     def __init__(self):
         self.passed = []
         self.failed = []
@@ -298,7 +298,7 @@ def test_e_call_does_not_unwind_module_callables():
 
 
 def main():
-    runner = TestRunner()
+    runner = StandaloneRunner()
     runner.run("a_change_as_list_does_not_crash", test_a_change_as_list_does_not_crash)
     runner.run("a_change_as_int_does_not_crash", test_a_change_as_int_does_not_crash)
     runner.run("b_operations_as_string_treated_as_empty", test_b_operations_as_string_treated_as_empty)
