@@ -869,6 +869,9 @@ export function TaskDrawer({
               />
             </Section>
 
+            <details className="rounded-md border border-(--ui-stroke-tertiary) px-3 py-2">
+              <summary className="cursor-pointer text-[0.75rem] font-medium">{k.advanced}</summary>
+              <div className="mt-3 flex flex-col gap-4">
             {detail.events.length > 0 && (
               <Section label={k.activity(detail.events.length)}>
                 <ScrollFade deps={detail.events.length} max="7rem">
@@ -950,6 +953,8 @@ export function TaskDrawer({
               onUpload={file => uploadMut.mutate(file)}
               pending={uploadMut.isPending}
             />
+              </div>
+            </details>
           </div>
         )}
       </div>

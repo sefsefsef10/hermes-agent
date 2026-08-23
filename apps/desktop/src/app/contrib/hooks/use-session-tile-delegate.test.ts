@@ -12,8 +12,12 @@ vi.mock('@/hermes', async importActual => ({
   ...(await importActual<typeof HermesModule>()),
   getLatestSessionMessages: vi.fn(async () => ({ messages: [], session_id: '' }))
 }))
+vi.mock('@/store/session-request-router', () => ({
+  requestForSessionProfile: vi.fn(async (_profile, requestGateway, method, params) => requestGateway(method, params))
+}))
 
 const { getLatestSessionMessages } = await import('@/hermes')
+const { requestForSessionProfile } = await import('@/store/session-request-router')
 
 const row = (over: Partial<SessionInfo>): SessionInfo =>
   ({
@@ -59,6 +63,7 @@ describe('useSessionTileDelegate resumeTile', () => {
   beforeEach(() => {
     setSessions([])
     vi.mocked(getLatestSessionMessages).mockClear()
+    vi.mocked(requestForSessionProfile).mockClear()
   })
 
   afterEach(() => {
@@ -105,6 +110,28 @@ describe('useSessionTileDelegate resumeTile', () => {
       profile: 'default',
       omit_messages: true
     })
+  })
+
+  it("routes a cross-profile tile resume through the owning profile's socket", async () => {
+    setSessions([row({ id: 'stored-default', profile: 'default' })])
+
+    const requestGateway = vi.fn(async () => {
+      throw new Error('ambient chief socket must not receive the default-profile resume')
+    })
+
+    vi.mocked(requestForSessionProfile).mockResolvedValueOnce({ session_id: 'runtime-default' } as never)
+
+    renderTile(requestGateway)
+    const runtimeId = await sessionTileDelegate()!.resumeTile('stored-default')
+
+    expect(runtimeId).toBe('runtime-default')
+    expect(requestForSessionProfile).toHaveBeenCalledWith('default', requestGateway, 'session.resume', {
+      session_id: 'stored-default',
+      cols: 96,
+      profile: 'default',
+      omit_messages: true
+    })
+    expect(requestGateway).not.toHaveBeenCalled()
   })
 
   it('reuses a warm binding that still carries a transcript', async () => {

@@ -590,6 +590,8 @@ export interface Translations {
       toolsetsWipeConfirm: string
       keepAwakeTitle: string
       keepAwakeDesc: string
+      closeToTrayTitle: string
+      closeToTrayDesc: string
       disableF12Title: string
       disableF12Desc: string
       attachmentSizeTitle: string

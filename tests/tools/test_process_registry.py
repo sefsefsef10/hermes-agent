@@ -266,6 +266,220 @@ def test_request_close_terminal_invokes_sink_without_killing(registry):
     assert s.id in registry._running
 
 
+def test_watcher_enqueue_and_drain_are_lossless_under_concurrency(registry):
+    total = 2000
+    drained = []
+
+    def producer():
+        for i in range(total):
+            registry.enqueue_watcher({"session_id": f"proc_{i}"})
+
+    thread = threading.Thread(target=producer)
+    thread.start()
+    while thread.is_alive():
+        drained.extend(registry.drain_pending_watchers())
+    thread.join()
+    drained.extend(registry.drain_pending_watchers())
+
+    assert len(drained) == total
+    assert {item["session_id"] for item in drained} == {
+        f"proc_{i}" for i in range(total)
+    }
+
+
+def test_pty_reader_start_failure_cleans_child_without_pipe_fallback(registry, monkeypatch):
+    import types
+    import tools.process_registry as module
+
+    class FakePty:
+        pid = 4242
+        def __init__(self):
+            self.alive = True
+            self.terminate_forces = []
+            self.waited = 0
+        def terminate(self, force=False):
+            self.terminate_forces.append(force)
+            self.alive = False
+        def isalive(self):
+            return self.alive
+        def wait(self):
+            assert not self.alive
+            self.waited += 1
+
+    pty = FakePty()
+    class FakePtyClass:
+        @staticmethod
+        def spawn(*args, **kwargs):
+            return pty
+    class FailingThread:
+        def __init__(self, *args, **kwargs):
+            pass
+        def start(self):
+            raise RuntimeError("reader start failed")
+
+    pty_backend_module = types.ModuleType("pty_backend")
+    pty_backend_module.PtyProcess = FakePtyClass
+    monkeypatch.setitem(sys.modules, "winpty", pty_backend_module)
+    monkeypatch.setitem(sys.modules, "ptyprocess", pty_backend_module)
+    monkeypatch.setattr(module.threading, "Thread", FailingThread)
+    monkeypatch.setattr(module, "_safe_host_start_time", lambda *a: None, raising=False)
+
+    with pytest.raises(RuntimeError, match="reader start failed"):
+        registry.spawn_local("printf duplicate-check", use_pty=True)
+
+    assert pty.terminate_forces == [False]
+    assert pty.waited == 1
+    assert not registry._running
+
+
+def test_pty_setup_failure_terminate_then_kill_with_bounded_wait(registry, monkeypatch):
+    """PTY reader setup failure must terminate, then kill, and not hang on wait.
+
+    Host-native: whichever PTY backend this OS actually imports. Does not
+    fake ``_IS_WINDOWS`` or the host platform. A successful terminate call is
+    not treated as proof of exit: the first bounded wait times out, so cleanup
+    must escalate to kill and perform one final bounded reap wait.
+    """
+    import types
+    import tools.process_registry as module
+
+    class FakePty:
+        pid = 4242
+
+        def __init__(self):
+            self.alive = True
+            self.terminate_forces = []
+            self.wait_calls = 0
+
+        def terminate(self, force=False):
+            self.terminate_forces.append(force)
+            if force:
+                self.alive = False
+
+        def isalive(self):
+            return self.alive
+
+        def wait(self):
+            assert not self.alive
+            self.wait_calls += 1
+
+    pty = FakePty()
+
+    class FakePtyClass:
+        @staticmethod
+        def spawn(*args, **kwargs):
+            return pty
+
+    fake_mod = types.ModuleType("pty_backend")
+    fake_mod.PtyProcess = FakePtyClass
+
+    class FailingThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("reader start failed")
+
+    popen_calls = []
+
+    def _no_pipe(*args, **kwargs):
+        popen_calls.append((args, kwargs))
+        raise AssertionError("PTY failure must not fall through to pipe spawn")
+
+    clock = iter((0.0, 6.0, 6.0))
+    monkeypatch.setattr(module.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    monkeypatch.setitem(sys.modules, "winpty", fake_mod)
+    monkeypatch.setitem(sys.modules, "ptyprocess", fake_mod)
+    monkeypatch.setattr(module.threading, "Thread", FailingThread)
+    monkeypatch.setattr(module, "_find_shell", lambda: "bash")
+    monkeypatch.setattr(registry, "_safe_host_start_time", lambda *a, **k: None)
+    monkeypatch.setattr(module.subprocess, "Popen", _no_pipe)
+    monkeypatch.setattr(registry, "_write_checkpoint", lambda: None)
+
+    with pytest.raises(RuntimeError, match="reader start failed"):
+        registry.spawn_local("printf duplicate-check", use_pty=True)
+
+    assert pty.terminate_forces == [False, True]
+    assert pty.wait_calls == 1
+    assert not registry._running
+    assert popen_calls == []
+
+
+def test_pty_cleanup_falls_back_when_systemd_scope_stop_fails(monkeypatch):
+    """A failed scope stop must still terminate and reap the PTY child."""
+    import tools.process_registry as module
+
+    class FakePty:
+        def __init__(self):
+            self.alive = True
+            self.terminate_forces = []
+            self.wait_calls = 0
+
+        def terminate(self, force=False):
+            self.terminate_forces.append(force)
+            self.alive = False
+
+        def isalive(self):
+            return self.alive
+
+        def wait(self):
+            assert not self.alive
+            self.wait_calls += 1
+
+    stopped = []
+    pty = FakePty()
+    monkeypatch.setattr(
+        module,
+        "_stop_systemd_unit",
+        lambda unit: stopped.append(unit) or False,
+    )
+
+    module._cleanup_pty_after_setup_failure(pty, "hermes-worker-test.scope")
+
+    assert stopped == ["hermes-worker-test.scope"]
+    assert pty.terminate_forces == [False]
+    assert pty.wait_calls == 1
+
+
+def test_pty_cleanup_uses_host_compatible_hard_kill_fallback(monkeypatch):
+    """If graceful and forced terminate do not exit, use the host PTY kill API."""
+    import tools.process_registry as module
+
+    class FakePty:
+        def __init__(self):
+            self.alive = True
+            self.terminate_forces = []
+            self.kill_args = []
+            self.wait_calls = 0
+
+        def terminate(self, force=False):
+            self.terminate_forces.append(force)
+
+        def kill(self, *args):
+            self.kill_args.append(args)
+            self.alive = False
+
+        def isalive(self):
+            return self.alive
+
+        def wait(self):
+            assert not self.alive
+            self.wait_calls += 1
+
+    clock = iter((0.0, 6.0, 6.0, 12.0, 12.0))
+    monkeypatch.setattr(module.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    pty = FakePty()
+
+    module._cleanup_pty_after_setup_failure(pty)
+
+    assert pty.terminate_forces == [False, True]
+    expected_kill_args = [(getattr(signal, "SIGKILL", signal.SIGTERM),)]
+    assert pty.kill_args == expected_kill_args
+    assert pty.wait_calls == 1
+
+
 def test_reader_loop_streams_incremental_chunks_from_read1(registry, monkeypatch):
     """Local reader must emit live chunks, not one EOF burst.
 
@@ -570,6 +784,13 @@ class TestStdinHelpers:
         proc.stdin.close.assert_called_once()
         assert result["status"] == "ok"
 
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason=(
+            "POSIX terminal EOF contract: pywinpty sends Ctrl-D, but native "
+            "Windows console programs do not treat Ctrl-D as end-of-file"
+        ),
+    )
     def test_close_stdin_allows_eof_driven_process_to_finish(self, registry, tmp_path):
         """PTY mode: writing data + sending EOF lets an EOF-driven child finish.
 
@@ -773,6 +994,64 @@ class TestSpawnEnvSanitization:
         # A failed launch must not be exposed as a running/tracked session.
         assert session.id not in registry._running
 
+    def test_spawn_via_env_start_failure_cleans_registry_and_terminates_remote(
+        self, registry
+    ):
+        """Thread.start failure after _commit_running must not leak the child.
+
+        The sandbox process already exists (PID captured via env.execute).
+        A failed poller thread must untrack the session and best-effort
+        terminate that remote PID through the environment execute interface.
+        """
+        class FakeEnv:
+            def __init__(self):
+                self.commands = []
+                self.alive = True
+
+            def execute(self, command, **kwargs):
+                self.commands.append((command, dict(kwargs)))
+                if "kill -0 -- -424242" in command:
+                    return {"output": "alive:777\n" if self.alive else "dead\n", "returncode": 0}
+                if "ps -eo pgid=,stat=" in command:
+                    return {"output": "alive\n" if self.alive else "dead\n", "returncode": 0}
+                if "kill -TERM -- -424242" in command:
+                    self.alive = False
+                    return {"output": "", "returncode": 0}
+                return {"output": "424242 777\n", "returncode": 0}
+
+        class FailingThread:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                raise RuntimeError("poller start failed")
+
+        env = FakeEnv()
+        checkpoint_sizes = []
+
+        with patch("tools.process_registry.threading.Thread", FailingThread), \
+            patch.object(
+                registry,
+                "_write_checkpoint",
+                side_effect=lambda: checkpoint_sizes.append(len(registry._running)),
+            ):
+            with pytest.raises(RuntimeError, match="poller start failed"):
+                registry.spawn_via_env(env, "echo hello")
+
+        assert registry.list_sessions() == []
+        assert checkpoint_sizes == [1, 0]
+        kill_cmds = [
+            (command, kwargs)
+            for command, kwargs in env.commands
+            if command.startswith("kill -TERM -- -")
+        ]
+        assert len(kill_cmds) == 1
+        kill_command, kill_kwargs = kill_cmds[0]
+        assert "-424242" in kill_command
+        assert kill_kwargs.get("timeout") is not None
+        assert kill_kwargs["timeout"] > 0
+        assert env.alive is False
+
     def test_env_poller_quotes_temp_paths_with_spaces(self, registry):
         session = _make_session(sid="proc_space")
         session.exited = False
@@ -805,6 +1084,205 @@ class TestSpawnEnvSanitization:
         assert env.commands[0][0] == "cat '/path with spaces/hermes_bg.log' 2>/dev/null"
         assert env.commands[1][0] == "kill -0 \"$(cat '/path with spaces/hermes_bg.pid' 2>/dev/null)\" 2>/dev/null; echo $?"
         assert env.commands[2][0] == "cat '/path with spaces/hermes_bg.exit' 2>/dev/null"
+
+
+class _WslSandboxEnv:
+    """Real disposable Linux execution boundary for Windows integration tests."""
+
+    def __init__(self):
+        self.last_spawn_identity = None
+        probe = self._run("mktemp -d /tmp/hermes-process-registry-test.XXXXXX")
+        if probe.returncode != 0 or not probe.stdout.strip().startswith("/tmp/"):
+            raise RuntimeError(probe.stderr.strip() or "could not create WSL temp dir")
+        self.temp_dir = probe.stdout.strip()
+
+    @staticmethod
+    def _run(command, timeout=15):
+        return subprocess.run(
+            ["wsl.exe", "--exec", "bash", "-lc", command],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+
+    def get_temp_dir(self):
+        return self.temp_dir
+
+    def execute(self, command, timeout=15, **_kwargs):
+        result = self._run(command, timeout=timeout)
+        payload = {"output": result.stdout, "returncode": result.returncode}
+        if "nohup setsid" in command and result.returncode == 0:
+            for line in result.stdout.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and all(part.isdigit() for part in parts):
+                    self.last_spawn_identity = (int(parts[0]), int(parts[1]))
+                    break
+        return payload
+
+    def close(self):
+        self._run(f"rm -rf -- {self.temp_dir}")
+
+
+@pytest.fixture()
+def wsl_sandbox_env():
+    try:
+        env = _WslSandboxEnv()
+    except (FileNotFoundError, subprocess.SubprocessError, RuntimeError) as exc:
+        pytest.skip(f"WSL2 Linux sandbox is unavailable: {exc}")
+    try:
+        yield env
+    finally:
+        env.close()
+
+
+@pytest.mark.windows_only
+def test_real_wsl_sandbox_process_tree_identity_and_pid_reuse_guard(
+    registry, wsl_sandbox_env, tmp_path, monkeypatch
+):
+    """Exercise the real spawn wrapper, descendant group, and reuse refusal.
+
+    WSL2 is the disposable sandbox boundary on the Windows release host. This
+    intentionally crosses a real process boundary and reads Linux ``/proc``;
+    mocks cannot prove that the recorded PID is the process-group leader or
+    that a mismatched start identity prevents a signal.
+    """
+    env = wsl_sandbox_env
+    marker = f"{env.get_temp_dir()}/tree.ids"
+    monkeypatch.setattr(
+        "tools.process_registry.CHECKPOINT_PATH", tmp_path / "processes.json"
+    )
+    session = registry.spawn_via_env(
+        env,
+        f"sleep 30 & child=$!; printf '%s %s\\n' \"$$\" \"$child\" > {marker}; wait",
+    )
+    original_start = session.sandbox_start_time
+
+    try:
+        observed = {"output": ""}
+
+        def _tree_ready():
+            nonlocal observed
+            observed = env.execute(f"test -s {marker} && cat {marker}")
+            return observed["returncode"] == 0 and len(observed["output"].split()) == 2
+
+        assert _wait_until(_tree_ready, timeout=5.0), "sandbox descendant did not start"
+        leader, child = (int(value) for value in observed["output"].split())
+        assert leader == session.pid
+        pgids = env.execute(
+            f"ps -o pgid= -p {leader} -p {child} | tr -d ' ' | sort -u"
+        )
+        assert pgids["returncode"] == 0
+        assert pgids["output"].split() == [str(session.pid)]
+        assert registry._env_process_state(env, session.pid, original_start) == "alive"
+
+        # A live process group with the wrong kernel start identity is treated
+        # as PID reuse and must not receive TERM or KILL.
+        session.sandbox_start_time = original_start + 1
+        assert registry._env_process_state(
+            env, session.pid, session.sandbox_start_time
+        ) == "reused"
+        assert registry._terminate_env_group(session) is False
+        still_alive = env.execute(f"kill -0 {leader} && kill -0 {child}")
+        assert still_alive["returncode"] == 0
+
+        session.sandbox_start_time = original_start
+        result = registry.kill_process(session.id, source="test_public_kill")
+        assert result["status"] == "killed"
+        assert registry._env_process_state(env, session.pid, original_start) == "dead"
+    finally:
+        session.sandbox_start_time = original_start
+        env.execute(f"kill -KILL -- -{session.pid} 2>/dev/null || true")
+        registry._running.pop(session.id, None)
+
+
+@pytest.mark.windows_only
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_real_wsl_fast_exit_preserves_exact_code(
+    registry, wsl_sandbox_env, tmp_path, monkeypatch, exit_code
+):
+    """Immediate real sandbox exits retain their exact completion result."""
+    monkeypatch.setattr(
+        "tools.process_registry.CHECKPOINT_PATH", tmp_path / "processes.json"
+    )
+    sessions = [registry.spawn_via_env(wsl_sandbox_env, f"exit {exit_code}") for _ in range(5)]
+    assert _wait_until(lambda: all(session.exited for session in sessions), timeout=8.0)
+    assert [
+        (session.exit_code, session.completion_reason) for session in sessions
+    ] == [(exit_code, "exited")] * 5
+
+
+@pytest.mark.windows_only
+def test_real_wsl_public_kill_escalates_after_leader_exits(
+    registry, wsl_sandbox_env, tmp_path, monkeypatch
+):
+    """The public path KILLs a verified group whose leader exits on TERM."""
+    env = wsl_sandbox_env
+    marker = f"{env.get_temp_dir()}/term-tree.ids"
+    monkeypatch.setattr(
+        "tools.process_registry.CHECKPOINT_PATH", tmp_path / "processes.json"
+    )
+    monkeypatch.setattr(
+        ProcessRegistry, "_daemon_term_grace_seconds", staticmethod(lambda: 0.2)
+    )
+    session = registry.spawn_via_env(
+        env,
+        "trap 'exit 0' TERM; "
+        "bash -c \"trap '' TERM; sleep 30\" & child=$!; "
+        f"printf '%s %s\\n' \"$$\" \"$child\" > {marker}; wait",
+    )
+    try:
+        assert _wait_until(
+            lambda: env.execute(f"test -s {marker}")["returncode"] == 0,
+            timeout=5.0,
+        )
+        leader, child = map(int, env.execute(f"cat {marker}")["output"].split())
+        assert leader == session.pid
+
+        result = registry.kill_process(session.id, source="test_public_kill")
+
+        assert result["status"] == "killed"
+        child_dead = env.execute(
+            f"test ! -r /proc/{child}/stat || "
+            f"[ \"$(awk '{{print $3}}' /proc/{child}/stat)\" = Z ]"
+        )
+        assert child_dead["returncode"] == 0
+        assert env.execute(f"kill -0 -- -{leader}")["returncode"] != 0
+    finally:
+        env.execute(f"kill -KILL -- -{session.pid} 2>/dev/null || true")
+        registry._running.pop(session.id, None)
+
+
+@pytest.mark.windows_only
+def test_real_wsl_checkpoint_failure_reaps_spawned_sandbox_group(
+    registry, wsl_sandbox_env, tmp_path, monkeypatch
+):
+    """A real child created before checkpoint failure is not left untracked."""
+    env = wsl_sandbox_env
+    checkpoint = tmp_path / "processes.json"
+    monkeypatch.setattr("tools.process_registry.CHECKPOINT_PATH", checkpoint)
+    original_write = registry._write_checkpoint
+    writes = 0
+
+    def _fail_first_checkpoint(*args, **kwargs):
+        nonlocal writes
+        writes += 1
+        if writes == 1:
+            raise OSError("integration checkpoint failure")
+        return original_write(*args, **kwargs)
+
+    monkeypatch.setattr(registry, "_write_checkpoint", _fail_first_checkpoint)
+
+    with pytest.raises(OSError, match="integration checkpoint failure"):
+        registry.spawn_via_env(env, "sleep 30 & wait")
+
+    assert writes == 2
+    assert registry.list_sessions() == []
+    assert env.last_spawn_identity is not None
+    pid, start = env.last_spawn_identity
+    assert registry._env_process_state(env, pid, start) == "dead"
+    assert json.loads(checkpoint.read_text(encoding="utf-8")) == []
 
 
 # =========================================================================
@@ -844,7 +1322,7 @@ class TestPopenLeakOnSetupFailure:
         with patch("tools.process_registry._find_shell", return_value="/bin/bash"), \
              patch("subprocess.Popen", return_value=proc), \
              patch("threading.Thread", side_effect=boom), \
-             patch("os.getpgid", side_effect=ProcessLookupError), \
+             patch("os.getpgid", side_effect=ProcessLookupError, create=True), \
              patch.object(registry, "_write_checkpoint"):
             with pytest.raises(RuntimeError, match="Thread creation failed"):
                 registry.spawn_local("echo hello", cwd="/tmp")
@@ -927,7 +1405,10 @@ class TestSpawnRewriteCompoundBackground:
         fake_thread.daemon = False
 
         with patch("tools.process_registry._find_shell", return_value="/bin/bash"), \
-             patch.dict("sys.modules", {"ptyprocess": mock_pty_module}), \
+             patch.dict(
+                 "sys.modules",
+                 {"winpty": mock_pty_module, "ptyprocess": mock_pty_module},
+             ), \
              patch("threading.Thread", return_value=fake_thread), \
              patch.object(registry, "_write_checkpoint"):
             session = registry.spawn_local(
@@ -1069,32 +1550,22 @@ class TestKillProcess:
 
         terminate_calls = []
 
-        class FakeProcess:
-            def __init__(self, pid):
-                self.pid = pid
-            def children(self, recursive=False):
-                return []
-            def terminate(self):
-                terminate_calls.append(("terminate", self.pid))
-
-        import psutil as _psutil
-
         try:
-            # Post-#21561: liveness probe routes through
-            # ``ProcessRegistry._is_host_pid_alive`` (→
-            # ``gateway.status._pid_exists``), and the actual kill on POSIX
-            # routes through ``psutil.Process(pid).terminate()``. Neither
-            # touches ``os.kill`` directly. Mock both seams.  Disable the
-            # SIGKILL-escalation step (grace=0) so it doesn't call
-            # ``psutil.wait_procs`` on the FakeProcess.
+            # This test owns the platform-neutral routing seam. Platform-specific
+            # tree termination is covered independently below, so do not assert
+            # POSIX psutil behavior while running the Windows suite.
             with patch("gateway.status._pid_exists", return_value=True), \
-                 patch.object(ProcessRegistry, "_daemon_term_grace_seconds",
-                              staticmethod(lambda: 0.0)), \
-                 patch.object(_psutil, "Process", side_effect=lambda pid: FakeProcess(pid)):
+                 patch.object(
+                     ProcessRegistry,
+                     "_terminate_host_pid",
+                     side_effect=lambda pid, expected=None: terminate_calls.append(
+                         (pid, expected)
+                     ),
+                 ):
                 result = registry.kill_process(s.id)
 
             assert result["status"] == "killed"
-            assert ("terminate", 424242) in terminate_calls
+            assert terminate_calls == [(424242, None)]
         finally:
             registry._running.pop(s.id, None)
 
@@ -1311,6 +1782,7 @@ class TestTerminateHostPidPosix:
                 terminate_order.append(self.pid)
 
         monkeypatch.setattr(psutil, "Process", _FakeParent)
+        monkeypatch.setattr(pr, "_IS_WINDOWS", False)
         # This test covers only the SIGTERM tree-walk ordering; disable the
         # SIGKILL-escalation step (which would call psutil.wait_procs on the
         # fakes) by setting the grace to 0.
@@ -1336,6 +1808,7 @@ class TestTerminateHostPidPosix:
             kill_calls.append((pid, sig))
 
         monkeypatch.setattr(psutil, "Process", boom)
+        monkeypatch.setattr(pr, "_IS_WINDOWS", False)
         monkeypatch.setattr(pr.os, "kill", fake_kill)
 
         pr.ProcessRegistry._terminate_host_pid(12345)
@@ -2413,3 +2886,205 @@ class TestGetByPrefix:
         result = registry.poll("4dae56ca")
         assert result["session_id"] == "proc_4dae56ca81f6"
         assert result["status"] == "running"
+
+
+# =========================================================================
+# Spawn races: reader/poller vs _running insert + notify metadata
+# =========================================================================
+
+
+class _ImmediateThread:
+    """Run the target on start() so a short-lived child can finish at the
+    spawn/register seam instead of racing on wall-clock timing."""
+
+    def __init__(self, target=None, args=(), kwargs=None, daemon=None, name=None):
+        self._target = target
+        self._args = args
+        self._kwargs = kwargs or {}
+        self.daemon = daemon
+        self.name = name
+
+    def start(self):
+        if self._target is not None:
+            self._target(*self._args, **self._kwargs)
+
+    def is_alive(self):
+        return False
+
+    def join(self, timeout=None):
+        return None
+
+
+def _already_exited_popen(*_args, **_kwargs):
+    """A Popen-like child that has already exited and whose stdout is EOF."""
+    stdout = MagicMock(spec=["read", "fileno", "buffer"])
+    stdout.buffer = None
+    stdout.read.return_value = ""
+    stdout.fileno.side_effect = OSError("no fd")
+    proc = MagicMock()
+    proc.pid = 4242
+    proc.stdout = stdout
+    proc.stdin = MagicMock()
+    proc.poll.return_value = 0
+    proc.returncode = 0
+    proc.wait.return_value = 0
+    return proc
+
+
+def _already_exited_pty():
+    pty = MagicMock()
+    pty.pid = 4243
+    pty.isalive.return_value = False
+    pty.read.side_effect = EOFError
+    pty.wait.return_value = None
+    pty.exitstatus = 0
+    return pty
+
+
+class _InstantExitEnv:
+    """Sandbox backend whose wrapper reports a PID, then the poller sees exit."""
+
+    def execute(self, command, **_kwargs):
+        if "nohup" in command or "mkdir -p" in command:
+            return {"output": "4244 888\n", "returncode": 0}
+        if "kill -0" in command:
+            return {"output": "1\n", "returncode": 0}
+        if ".exit" in command:
+            return {"output": "0\n", "returncode": 0}
+        if ".log" in command:
+            return {"output": "done\n", "returncode": 0}
+        return {"output": "4244\n", "returncode": 0}
+
+
+def _assert_single_completion(registry, session):
+    assert session.exited is True
+    assert session.id not in registry._running
+    assert session.id in registry._finished
+    assert registry.completion_queue.qsize() == 1
+    item = registry.completion_queue.get_nowait()
+    assert item["type"] == "completion"
+    assert item["session_id"] == session.id
+    assert item["exit_code"] == 0
+    assert registry.completion_queue.empty()
+
+
+class TestSpawnRegistersBeforeReaderCanFinish:
+    """A child that exits at the spawn seam must still emit exactly one
+    notify_on_complete event, and the in-flight checkpoint must already
+    carry notification metadata.
+
+    Two coupled races:
+      1. local/PTY/env readers used to start before the session was inserted
+         into ``_running``, so ``_move_to_finished`` saw ``was_running=False``
+         and dropped the completion.
+      2. ``notify_on_complete`` used to be stamped after spawn returned, so
+         even a correctly ordered reader finished with the flag still False.
+    """
+
+    def _spawn_local_at_seam(self, registry, tmp_path, **spawn_kwargs):
+        checkpoints = []
+
+        def capturing_checkpoint(*_a, **_kw):
+            checkpoints.append({
+                sid: {
+                    "notify_on_complete": s.notify_on_complete,
+                    "watch_patterns": list(s.watch_patterns),
+                    "watcher_platform": s.watcher_platform,
+                    "parent_session_id": s.parent_session_id,
+                    "exited": s.exited,
+                }
+                for sid, s in registry._running.items()
+            })
+
+        with patch("tools.process_registry._find_shell", return_value="/bin/bash"), \
+             patch("tools.process_registry.subprocess.Popen", side_effect=_already_exited_popen), \
+             patch("tools.process_registry.threading.Thread", _ImmediateThread), \
+             patch.object(registry, "_write_checkpoint", capturing_checkpoint), \
+             patch.object(registry, "_safe_host_start_time", return_value=111):
+            session = registry.spawn_local(
+                "echo done",
+                cwd=str(tmp_path),
+                **spawn_kwargs,
+            )
+        return session, checkpoints
+
+    def test_local_instant_exit_fires_one_completion(self, registry, tmp_path):
+        session, checkpoints = self._spawn_local_at_seam(
+            registry,
+            tmp_path,
+            notify_on_complete=True,
+            watcher_platform="telegram",
+            parent_session_id="sess-parent",
+        )
+        _assert_single_completion(registry, session)
+        running_snapshots = [snap for snap in checkpoints if snap]
+        assert running_snapshots, "session must be in _running before the reader finishes"
+        meta = next(iter(running_snapshots[0].values()))
+        assert meta["notify_on_complete"] is True
+        assert meta["watcher_platform"] == "telegram"
+        assert meta["parent_session_id"] == "sess-parent"
+        assert meta["exited"] is False
+
+    def test_pty_instant_exit_fires_one_completion(self, registry, tmp_path):
+        fake_pty = _already_exited_pty()
+        fake_cls = MagicMock()
+        fake_cls.spawn.return_value = fake_pty
+        fake_mod = MagicMock()
+        fake_mod.PtyProcess = fake_cls
+        checkpoints = []
+
+        def capturing_checkpoint(*_a, **_kw):
+            checkpoints.append({
+                sid: s.notify_on_complete
+                for sid, s in registry._running.items()
+                if not s.exited
+            })
+
+        with patch.dict(sys.modules, {"winpty": fake_mod, "ptyprocess": fake_mod}), \
+             patch("tools.process_registry._find_shell", return_value="/bin/bash"), \
+             patch("tools.process_registry.subprocess.Popen", side_effect=_already_exited_popen), \
+             patch("tools.process_registry.threading.Thread", _ImmediateThread), \
+             patch.object(registry, "_write_checkpoint", capturing_checkpoint), \
+             patch.object(registry, "_safe_host_start_time", return_value=111):
+            session = registry.spawn_local(
+                "echo done",
+                cwd=str(tmp_path),
+                use_pty=True,
+                notify_on_complete=True,
+            )
+
+        assert fake_cls.spawn.called, "PTY spawn path was not used"
+        _assert_single_completion(registry, session)
+        assert any(session.id in snap for snap in checkpoints)
+
+    def test_env_instant_exit_fires_one_completion(self, registry):
+        checkpoints = []
+
+        def capturing_checkpoint(*_a, **_kw):
+            checkpoints.append({
+                sid: s.notify_on_complete
+                for sid, s in registry._running.items()
+                if not s.exited
+            })
+
+        with patch("tools.process_registry.threading.Thread", _ImmediateThread), \
+             patch("tools.process_registry.time.sleep", return_value=None), \
+             patch.object(registry, "_write_checkpoint", capturing_checkpoint):
+            session = registry.spawn_via_env(
+                _InstantExitEnv(),
+                "echo done",
+                notify_on_complete=True,
+            )
+
+        _assert_single_completion(registry, session)
+        assert any(session.id in snap for snap in checkpoints)
+
+    def test_watch_without_notify_does_not_enqueue_completion(self, registry, tmp_path):
+        session, _checkpoints = self._spawn_local_at_seam(
+            registry,
+            tmp_path,
+            watch_patterns=["READY"],
+        )
+        assert session.exited is True
+        assert session.watch_patterns == ["READY"]
+        assert registry.completion_queue.empty()

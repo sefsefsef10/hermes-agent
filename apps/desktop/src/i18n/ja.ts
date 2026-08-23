@@ -748,7 +748,9 @@ export const ja = defineLocale({
       imported: '設定をインポートしました',
       invalidJson: '設定 JSON が無効です',
       keepAwakeTitle: 'コンピューターをスリープさせない',
-      keepAwakeDesc: '本体のスリープを防ぎ、長時間や夜通しの実行を継続します。画面は暗転できます。'
+      keepAwakeDesc: '本体のスリープを防ぎ、長時間や夜通しの実行を継続します。画面は暗転できます。',
+      closeToTrayTitle: 'システムトレイに閉じる',
+      closeToTrayDesc: 'メインウィンドウを閉じても Hermes をシステムトレイで実行し続けます。最小化は引き続きタスクバーに表示されます。'
     },
     quickEntry: {
       enabledTitle: 'クイック入力',

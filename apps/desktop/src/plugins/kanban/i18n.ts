@@ -50,6 +50,21 @@ type KanbanMessages = {
   allTenants: string
   showArchived: string
   groupRunning: string
+  chipBlocked: string
+  chipReview: string
+  chipRunning: string
+  chipStale: string
+  listView: string
+  boardView: string
+  more: string
+  advanced: string
+  attention: string
+  layout: string
+  retry: string
+  updatesPaused: string
+  createFirstTask: string
+  clearFilters: string
+  destination: string
   nSelected: (n: number) => string
   moveToShort: string
   assign: string
@@ -204,13 +219,13 @@ export const en: KanbanMessages = {
   newTaskCommand: 'Kanban: New task',
   countTip: (running, ready) => `Kanban — ${running} running, ${ready} ready`,
   col: {
-    triage: { label: 'Triage', help: 'Raw ideas — a specifier fleshes out the spec.' },
-    todo: { label: 'Todo', help: 'Waiting on dependencies, or unassigned.' },
+    triage: { label: 'Needs definition', help: 'Raw ideas — a specifier fleshes out the spec.' },
+    todo: { label: 'Waiting on dependencies', help: 'Waiting on dependencies, or unassigned.' },
     scheduled: { label: 'Scheduled', help: 'Waiting for a scheduled time to arrive.' },
-    ready: { label: 'Ready', help: 'Dependencies satisfied — assign a profile and the dispatcher runs it.' },
-    running: { label: 'Running', help: 'Claimed by a worker — an agent is on it. Set by the dispatcher.' },
-    blocked: { label: 'Blocked', help: 'The worker asked for human input.' },
-    review: { label: 'Review', help: 'A review agent is checking the work. Set by the dispatcher.' },
+    ready: { label: 'Ready to start', help: 'Dependencies satisfied — assign a profile and the dispatcher runs it.' },
+    running: { label: 'Working', help: 'Claimed by a worker — an agent is on it. Set by the dispatcher.' },
+    blocked: { label: 'Needs input', help: 'The worker asked for human input.' },
+    review: { label: 'Ready for review', help: 'A review agent is checking the work. Set by the dispatcher.' },
     done: { label: 'Done', help: 'Completed; dependent children become ready.' },
     archived: { label: 'Archived', help: 'Hidden from the default board view.' }
   },
@@ -250,6 +265,21 @@ export const en: KanbanMessages = {
   allTenants: 'All tenants',
   showArchived: 'Show archived',
   groupRunning: 'Group Running by profile',
+  chipBlocked: 'Needs input',
+  chipReview: 'Ready for review',
+  chipRunning: 'Working',
+  chipStale: 'Stale',
+  listView: 'List',
+  boardView: 'Board',
+  more: 'More',
+  advanced: 'Advanced',
+  attention: 'Attention',
+  layout: 'Layout',
+  retry: 'Retry',
+  updatesPaused: 'Updates paused',
+  createFirstTask: 'Create first task',
+  clearFilters: 'Clear filters',
+  destination: 'Destination',
   nSelected: n => `${n} selected`,
   moveToShort: 'Move to',
   assign: 'Assign',
@@ -406,13 +436,13 @@ const ja: KanbanMessages = {
   newTaskCommand: 'カンバン: 新しいタスク',
   countTip: (running, ready) => `カンバン — 実行中 ${running}、待機 ${ready}`,
   col: {
-    triage: { label: 'トリアージ', help: '生のアイデア — スペシファイアが仕様に整えます。' },
-    todo: { label: 'Todo', help: '依存関係の待ち、または未割り当て。' },
+    triage: { label: '定義が必要', help: '生のアイデア — スペシファイアが仕様に整えます。' },
+    todo: { label: '依存待ち', help: '依存関係の待ち、または未割り当て。' },
     scheduled: { label: 'スケジュール', help: '予定時刻を待っています。' },
-    ready: { label: 'Ready', help: '依存関係が解決済み — プロフィールを割り当てるとディスパッチャが実行します。' },
-    running: { label: '実行中', help: 'ワーカーが取得済み — エージェントが作業中。ディスパッチャが設定します。' },
-    blocked: { label: 'ブロック', help: 'ワーカーが人間の入力を求めています。' },
-    review: { label: 'レビュー', help: 'レビューエージェントが作業を確認中。ディスパッチャが設定します。' },
+    ready: { label: '開始可能', help: '依存関係が解決済み — プロフィールを割り当てるとディスパッチャが実行します。' },
+    running: { label: '作業中', help: 'ワーカーが取得済み — エージェントが作業中。ディスパッチャが設定します。' },
+    blocked: { label: '入力が必要', help: 'ワーカーが人間の入力を求めています。' },
+    review: { label: 'レビュー待ち', help: 'レビューエージェントが作業を確認中。ディスパッチャが設定します。' },
     done: { label: '完了', help: '完了。依存する子タスクが Ready になります。' },
     archived: { label: 'アーカイブ', help: 'デフォルトのボード表示から非表示。' }
   },
@@ -452,6 +482,21 @@ const ja: KanbanMessages = {
   allTenants: 'すべてのテナント',
   showArchived: 'アーカイブを表示',
   groupRunning: '実行中をプロフィールでグループ化',
+  chipBlocked: '入力が必要',
+  chipReview: 'レビュー待ち',
+  chipRunning: '作業中',
+  chipStale: '停滞',
+  listView: 'リスト',
+  boardView: 'ボード',
+  more: 'その他',
+  advanced: '詳細',
+  attention: '要対応',
+  layout: '表示',
+  retry: '再試行',
+  updatesPaused: '更新を一時停止',
+  createFirstTask: '最初のタスクを作成',
+  clearFilters: 'フィルタをクリア',
+  destination: '行き先',
   nSelected: n => `${n} 件選択中`,
   moveToShort: '移動',
   assign: '割り当て',
@@ -607,13 +652,13 @@ const zh: KanbanMessages = {
   newTaskCommand: '看板：新建任务',
   countTip: (running, ready) => `看板 — 运行中 ${running}、就绪 ${ready}`,
   col: {
-    triage: { label: '分诊', help: '原始想法 — 由细化代理整理出规格。' },
-    todo: { label: '待办', help: '等待依赖，或未分配。' },
+    triage: { label: '待定义', help: '原始想法 — 由细化代理整理出规格。' },
+    todo: { label: '等待依赖', help: '等待依赖，或未分配。' },
     scheduled: { label: '已排期', help: '等待预定时间到来。' },
-    ready: { label: '就绪', help: '依赖已满足 — 分配一个配置档，调度器即会运行它。' },
-    running: { label: '运行中', help: '已被工作单元领取 — 有代理在处理。由调度器设置。' },
-    blocked: { label: '受阻', help: '工作单元需要人工输入。' },
-    review: { label: '审查', help: '审查代理正在检查工作。由调度器设置。' },
+    ready: { label: '可以开始', help: '依赖已满足 — 分配一个配置档，调度器即会运行它。' },
+    running: { label: '进行中', help: '已被工作单元领取 — 有代理在处理。由调度器设置。' },
+    blocked: { label: '需要输入', help: '工作单元需要人工输入。' },
+    review: { label: '待审查', help: '审查代理正在检查工作。由调度器设置。' },
     done: { label: '完成', help: '已完成；依赖它的子任务变为就绪。' },
     archived: { label: '已归档', help: '从默认面板视图中隐藏。' }
   },
@@ -652,6 +697,21 @@ const zh: KanbanMessages = {
   allTenants: '所有租户',
   showArchived: '显示已归档',
   groupRunning: '按配置档分组运行中',
+  chipBlocked: '需要输入',
+  chipReview: '待审查',
+  chipRunning: '进行中',
+  chipStale: '停滞',
+  listView: '列表',
+  boardView: '看板',
+  more: '更多',
+  advanced: '高级',
+  attention: '需关注',
+  layout: '布局',
+  retry: '重试',
+  updatesPaused: '更新已暂停',
+  createFirstTask: '创建第一个任务',
+  clearFilters: '清除筛选',
+  destination: '目标',
   nSelected: n => `已选择 ${n} 个`,
   moveToShort: '移动到',
   assign: '分配',
@@ -805,13 +865,13 @@ const zhHant: KanbanMessages = {
   newTaskCommand: '看板：新增任務',
   countTip: (running, ready) => `看板 — 執行中 ${running}、就緒 ${ready}`,
   col: {
-    triage: { label: '分類', help: '原始想法 — 由細化代理整理出規格。' },
-    todo: { label: '待辦', help: '等待相依項目，或未指派。' },
+    triage: { label: '待定義', help: '原始想法 — 由細化代理整理出規格。' },
+    todo: { label: '等待相依', help: '等待相依項目，或未指派。' },
     scheduled: { label: '已排程', help: '等待預定時間到來。' },
-    ready: { label: '就緒', help: '相依項目已滿足 — 指派一個設定檔，排程器便會執行它。' },
-    running: { label: '執行中', help: '已被工作單元領取 — 有代理在處理。由排程器設定。' },
-    blocked: { label: '受阻', help: '工作單元需要人工輸入。' },
-    review: { label: '審查', help: '審查代理正在檢查工作。由排程器設定。' },
+    ready: { label: '可以開始', help: '相依項目已滿足 — 指派一個設定檔，排程器便會執行它。' },
+    running: { label: '進行中', help: '已被工作單元領取 — 有代理在處理。由排程器設定。' },
+    blocked: { label: '需要輸入', help: '工作單元需要人工輸入。' },
+    review: { label: '待審查', help: '審查代理正在檢查工作。由排程器設定。' },
     done: { label: '完成', help: '已完成；相依它的子任務變為就緒。' },
     archived: { label: '已封存', help: '從預設面板檢視中隱藏。' }
   },
@@ -850,6 +910,21 @@ const zhHant: KanbanMessages = {
   allTenants: '所有租戶',
   showArchived: '顯示已封存',
   groupRunning: '依設定檔分組執行中',
+  chipBlocked: '需要輸入',
+  chipReview: '待審查',
+  chipRunning: '進行中',
+  chipStale: '停滯',
+  listView: '列表',
+  boardView: '看板',
+  more: '更多',
+  advanced: '進階',
+  attention: '需關注',
+  layout: '版面',
+  retry: '重試',
+  updatesPaused: '更新已暫停',
+  createFirstTask: '建立第一個任務',
+  clearFilters: '清除篩選',
+  destination: '目標',
   nSelected: n => `已選取 ${n} 個`,
   moveToShort: '移至',
   assign: '指派',

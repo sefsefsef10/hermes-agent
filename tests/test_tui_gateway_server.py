@@ -4615,6 +4615,214 @@ def test_ws_orphan_reap_closes_worker_when_session_stays_detached(monkeypatch):
         server._sessions.pop("orphan-sid", None)
 
 
+def test_prompt_cancel_is_terminal_first_writer_wins_for_late_terminal_response():
+    rid = "terminal-race"
+    event = threading.Event()
+    with server._prompt_lock:
+        server._pending[rid] = ("terminal-race-sid", event)
+        server._pending_prompt_payloads[rid] = ("terminal.read.request", {})
+        server._answers.pop(rid, None)
+    server._clear_pending("terminal-race-sid")
+    response = server._respond("rpc-response", {"request_id": rid, "content": "late bytes"}, "content")
+    assert response["result"] == {"status": "ok"}
+    with server._prompt_lock:
+        assert server._answers[rid] == ""
+        server._pending.pop(rid, None)
+        server._pending_prompt_payloads.pop(rid, None)
+        server._answers.pop(rid, None)
+
+
+def test_session_pending_kind_waits_for_prompt_registry_lock():
+    rid = "pending-lock"
+    event = threading.Event()
+    entered = threading.Event()
+    finished = threading.Event()
+    with server._prompt_lock:
+        server._pending[rid] = ("pending-lock-sid", event)
+        server._pending_prompt_payloads[rid] = ("clarify.request", {})
+        def inspect():
+            entered.set()
+            assert server._session_pending_kind("pending-lock-sid") == "clarify"
+            finished.set()
+        thread = threading.Thread(target=inspect)
+        thread.start()
+        assert entered.wait(timeout=1.0)
+        assert not finished.is_set()
+    thread.join(timeout=1.0)
+    try:
+        assert not thread.is_alive()
+        assert finished.is_set()
+    finally:
+        with server._prompt_lock:
+            server._pending.pop(rid, None)
+            server._pending_prompt_payloads.pop(rid, None)
+
+
+@pytest.mark.parametrize("event, expected_kind", [("clarify.request", "clarify"), ("secret.request", "secret"), ("sudo.request", "sudo"), ("terminal.read.request", "terminal.read")])
+def test_session_pending_kind_supports_all_blocking_prompt_bridges(event, expected_kind):
+    rid = f"kind-{expected_kind}"
+    with server._prompt_lock:
+        server._pending[rid] = ("prompt-kind-sid", threading.Event())
+        server._pending_prompt_payloads[rid] = (event, {})
+    try:
+        assert server._session_pending_kind("prompt-kind-sid") == expected_kind
+    finally:
+        with server._prompt_lock:
+            server._pending.pop(rid, None)
+            server._pending_prompt_payloads.pop(rid, None)
+
+
+def test_ws_orphan_reap_reconnect_during_grace_preserves_pending_prompt(monkeypatch):
+    callbacks = []
+    registered = threading.Event()
+    result = []
+    class _Timer:
+        def __init__(self, _delay, callback): callbacks.append(callback)
+        def start(self): return None
+    sid = "reconnect-clarify"
+    server._sessions[sid] = _session(transport=server._detached_ws_transport, running=True)
+    monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
+    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(server, "_emit", lambda *_args, **_kwargs: registered.set())
+    waiter = threading.Thread(target=lambda: result.append(server._block("clarify.request", sid, {"question": "Choose?"}, timeout=5.0)))
+    waiter.start()
+    assert registered.wait(timeout=1.0)
+    try:
+        server._schedule_ws_orphan_reap(sid)
+        server._sessions[sid]["transport"] = object()
+        callbacks.pop(0)()
+        assert waiter.is_alive()
+        with server._prompt_lock:
+            rid = next(rid for rid, (owner, _ev) in server._pending.items() if owner == sid)
+        server._respond("rpc-response", {"request_id": rid, "answer": "A"}, "answer")
+        waiter.join(timeout=1.0)
+        assert result == ["A"]
+    finally:
+        server._clear_pending(sid)
+        waiter.join(timeout=1.0)
+        server._sessions.pop(sid, None)
+
+
+def test_ws_orphan_reap_rearms_while_running_without_pending_then_tears_down(
+    monkeypatch,
+):
+    """A detached running turn with no prompt must keep being rechecked.
+
+    Mid-turn sessions are not orphaned (`running=True`), so a WS-detach
+    while the agent is still working would otherwise drop the grace timer
+    and stay parked after unwind. Rearm across ticks, then tear down once
+    the turn is no longer running.
+    """
+    callbacks = []
+    torn_down = []
+
+    class _Timer:
+        def __init__(self, _delay, callback):
+            callbacks.append(callback)
+            self.daemon = False
+
+        def start(self):
+            return None
+
+    sid = "running-orphan-no-prompt"
+    server._sessions[sid] = _session(
+        transport=server._detached_ws_transport,
+        running=True,
+    )
+    monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
+    monkeypatch.setattr(server.threading, "Timer", _Timer)
+    monkeypatch.setattr(
+        server, "_session_has_active_delegations", lambda *a, **k: False
+    )
+    monkeypatch.setattr(
+        server,
+        "_teardown_session",
+        lambda session, *, end_reason="tui_close": torn_down.append(
+            (session, end_reason)
+        ),
+    )
+
+    try:
+        server._schedule_ws_orphan_reap(sid)
+
+        for tick in range(3):
+            assert callbacks, f"orphan reaper did not rearm before tick {tick}"
+            callbacks.pop(0)()
+            assert sid in server._sessions
+            assert torn_down == []
+            assert not server._session_pending_kind(sid)
+
+        server._sessions[sid]["running"] = False
+        assert callbacks, "orphan reaper dropped the timer before unwind"
+        callbacks.pop(0)()
+
+        assert sid not in server._sessions
+        assert len(torn_down) == 1
+        assert torn_down[0][1] == "ws_orphan_reap"
+        assert callbacks == []
+    finally:
+        server._sessions.pop(sid, None)
+
+
+def test_ws_orphan_reap_cancels_pending_clarify_and_reschedules(monkeypatch):
+    """A detached clarify cannot keep a running turn parked past WS grace."""
+    callbacks = []
+    result = []
+
+    class _Timer:
+        def __init__(self, _delay, callback):
+            callbacks.append(callback)
+            self.daemon = False
+
+        def start(self):
+            return None
+
+    sid = "orphaned-clarify"
+    server._sessions[sid] = _session(
+        transport=server._detached_ws_transport,
+        running=True,
+    )
+    monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
+    monkeypatch.setattr(server.threading, "Timer", _Timer)
+
+    waiter = threading.Thread(
+        target=lambda: result.append(
+            server._block(
+                "clarify.request",
+                sid,
+                {"question": "Choose?", "choices": ["A", "B"]},
+                timeout=5.0,
+            )
+        )
+    )
+    waiter.start()
+    deadline = time.time() + 1.0
+    while time.time() < deadline:
+        with server._prompt_lock:
+            if any(owner_sid == sid for owner_sid, _event in server._pending.values()):
+                break
+        time.sleep(0.005)
+
+    try:
+        server._schedule_ws_orphan_reap(sid)
+        callbacks.pop(0)()
+        waiter.join(timeout=1.0)
+
+        assert not waiter.is_alive(), "orphaned clarify remained blocked after grace"
+        assert result == [""]
+        assert len(callbacks) == 1, "running turn must be rechecked after it unwinds"
+        with server._prompt_lock:
+            assert not any(owner_sid == sid for owner_sid, _event in server._pending.values())
+    finally:
+        with server._prompt_lock:
+            for request_id, (owner_sid, event) in list(server._pending.items()):
+                if owner_sid == sid:
+                    server._answers[request_id] = "cleanup"
+                    event.set()
+        waiter.join(timeout=1.0)
+        server._sessions.pop(sid, None)
+
+
 def test_ws_orphan_reap_releases_resume_lock_before_slow_teardown(monkeypatch):
     """Grace reaping claims under the lock but finalizes after releasing it."""
     scheduled = {}

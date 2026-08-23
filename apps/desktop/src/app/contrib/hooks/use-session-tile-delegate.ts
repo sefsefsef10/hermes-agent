@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 
 import { getLatestSessionMessages, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS } from '@/hermes'
 import { toChatMessages } from '@/lib/chat-messages'
+import { requestForSessionProfile } from '@/store/session-request-router'
 import { publishSessionState, setSessionTileDelegate } from '@/store/session-states'
 import type { SessionResumeResponse } from '@/types/hermes'
 
@@ -137,7 +138,7 @@ export function useSessionTileDelegate({
 
         const [prefetch, resumed] = await Promise.all([
           getLatestSessionMessages(storedSessionId, profile).catch(() => null),
-          requestGateway<SessionResumeResponse>('session.resume', {
+          requestForSessionProfile<SessionResumeResponse>(profile, requestGateway, 'session.resume', {
             session_id: storedSessionId,
             cols: 96,
             omit_messages: true,

@@ -733,7 +733,9 @@ export const zhHant = defineLocale({
       imported: '設定已匯入',
       invalidJson: '設定 JSON 無效',
       keepAwakeTitle: '保持電腦喚醒',
-      keepAwakeDesc: '阻止本機睡眠，讓長時間或整夜執行持續進行。螢幕仍可變暗。'
+      keepAwakeDesc: '阻止本機睡眠，讓長時間或整夜執行持續進行。螢幕仍可變暗。',
+      closeToTrayTitle: '關閉到系統匣',
+      closeToTrayDesc: '關閉主視窗時讓 Hermes 繼續在系統匣執行。最小化仍會保留在工作列。'
     },
     quickEntry: {
       enabledTitle: '快速輸入',

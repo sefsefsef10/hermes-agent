@@ -44,3 +44,10 @@
     --kanban-arc-angle: 360deg;
   }
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .kanban-arc,
+  .kanban-arc--stale {
+    animation: none;
+  }
+}

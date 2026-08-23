@@ -255,8 +255,13 @@ declare global {
       glassSupported?: boolean
       /** Main-process fact: this OS can do any translucency at all (not Linux). */
       translucencySupported?: boolean
+      /** Windows/Linux can hide the primary window in a system tray. */
+      closeToTraySupported?: boolean
+      /** Main-process persisted close behavior; authoritative over localStorage. */
+      closeToTrayEnabled?: boolean
       setTranslucency?: (payload: TranslucencyState) => void
       setKeepAwake?: (on: boolean) => void
+      setCloseToTray?: (enabled: boolean) => void
       setDisableF12?: (blocked: boolean) => void
       setPreviewShortcutActive?: (active: boolean) => void
       openExternal: (url: string) => Promise<void>

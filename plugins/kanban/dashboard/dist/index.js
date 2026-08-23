@@ -8,11 +8,188 @@
  * Plain IIFE, no build step. Uses window.__HERMES_PLUGIN_SDK__ for React +
  * shadcn primitives; HTML5 drag-and-drop for card movement on desktop and
  * a pointer-based fallback for touch.
+ *
+ * Create-task helpers are defined first so Node can `require` this bundle
+ * without a DOM. Keep the factory aligned with ../create-task.js.
  */
+var HermesKanbanCreateTask = (typeof globalThis !== "undefined" && globalThis.HermesKanbanCreateTask) || null;
+if (!HermesKanbanCreateTask && typeof require === "function") {
+  try { HermesKanbanCreateTask = require("../create-task.js"); } catch (_e) { HermesKanbanCreateTask = null; }
+}
+if (!HermesKanbanCreateTask) {
+  HermesKanbanCreateTask = (function () {
+    "use strict";
+    function appendCreateExtras(body, input) {
+      var extras = input || {};
+      if (extras.body) body.body = extras.body;
+      if (extras.priority) body.priority = Number(extras.priority) || 0;
+      if (extras.parents && extras.parents.length) body.parents = extras.parents.slice();
+      if (extras.skills && extras.skills.length) body.skills = extras.skills.slice();
+      if (extras.workspaceKind && extras.workspaceKind !== "scratch") {
+        body.workspace_kind = extras.workspaceKind;
+      }
+      if (extras.workspacePath) body.workspace_path = extras.workspacePath;
+      if (extras.goalMode) {
+        body.goal_mode = true;
+        if (extras.goalMaxTurns) body.goal_max_turns = extras.goalMaxTurns;
+      }
+      if (extras.modelOverride) body.model_override = extras.modelOverride;
+      if (extras.providerOverride) body.provider_override = extras.providerOverride;
+      if (extras.reasoningEffort) body.reasoning_effort = extras.reasoningEffort;
+      return body;
+    }
+    function describeGlobalCreateDefaults(input) {
+      var loaded = !!(input && input.loaded);
+      var assignee = String((input && input.resolvedDefaultAssignee) || "default");
+      var workspaceKind = (input && input.workspaceKind) || "scratch";
+      var workspacePath = String((input && input.workspacePath) || "");
+      var assigneeLabel = assignee + " (default)";
+      var statusText = input && input.error
+        ? "Could not load dispatch defaults. Close and retry."
+        : loaded
+          ? ("Defaults: " + assignee + " · " + workspaceKind + (workspacePath ? " · " + workspacePath : ""))
+          : "Loading board defaults…";
+      return {
+        loaded: loaded,
+        assignee: assignee,
+        assigneeLabel: assigneeLabel,
+        statusText: statusText,
+        workspaceKind: workspaceKind,
+        workspacePath: workspacePath,
+      };
+    }
+    function buildGlobalPrimaryCreatePayload(input, defaults) {
+      var title = String((input && input.title) || "").trim();
+      if (!title) return null;
+      var resolved = describeGlobalCreateDefaults(defaults || {});
+      var parked = !!(input && input.parked);
+      var triage = !!(input && input.triage);
+      var explicitAssignee = input && Object.prototype.hasOwnProperty.call(input, "assignee");
+      var assignee;
+      if (parked) {
+        assignee = null;
+      } else if (explicitAssignee) {
+        var raw = input.assignee;
+        assignee = raw == null || String(raw).trim() === "" ? null : String(raw).trim();
+      } else {
+        assignee = resolved.assignee || null;
+      }
+      var workspaceKind = (input && input.workspaceKind) || resolved.workspaceKind;
+      var workspacePath = (input && input.workspacePath) || resolved.workspacePath;
+      var body = { title: title, assignee: assignee, triage: triage };
+      return appendCreateExtras(body, {
+        body: input && input.body,
+        priority: input && input.priority,
+        parents: input && input.parents,
+        skills: input && input.skills,
+        workspaceKind: workspaceKind,
+        workspacePath: workspacePath,
+        goalMode: input && input.goalMode,
+        goalMaxTurns: input && input.goalMaxTurns,
+        modelOverride: input && input.modelOverride,
+        providerOverride: input && input.providerOverride,
+        reasoningEffort: input && input.reasoningEffort,
+      });
+    }
+    function buildLaneCreatePayload(input) {
+      var title = String((input && input.title) || "").trim();
+      if (!title) return null;
+      var columnName = (input && input.columnName) || "";
+      var assigneeRaw = input && input.assignee;
+      var body = {
+        title: title,
+        assignee: assigneeRaw == null || String(assigneeRaw).trim() === "" ? null : String(assigneeRaw).trim(),
+        priority: Number((input && input.priority) || 0) || 0,
+        triage: columnName === "triage",
+      };
+      return appendCreateExtras(body, input);
+    }
+    function shouldActivateTaskCard(event) {
+      return !!(
+        event &&
+        event.target === event.currentTarget &&
+        (event.key === "Enter" || event.key === " ")
+      );
+    }
+    function applySuccessfulGlobalCreate(res, actions) {
+      var task = res && res.task;
+      var id = task && task.id ? String(task.id) : null;
+      var warning = (res && res.warning) ? res.warning : null;
+      if (!id) return { applied: false, openTaskId: null, warning: warning };
+      actions.closeDialog();
+      actions.openTask(id);
+      return { applied: true, openTaskId: id, warning: warning };
+    }
+    function bindGlobalCreateSubmit(createTask, actions) {
+      return function (body) {
+        return createTask(body).then(function (res) {
+          return applySuccessfulGlobalCreate(res, actions);
+        });
+      };
+    }
+    function submitGlobalCreate(onSubmit, body, gate) {
+      if (!gate || gate.busy) return Promise.resolve();
+      gate.busy = true;
+      if (typeof gate.onBusy === "function") gate.onBusy(true);
+      return Promise.resolve().then(function () {
+        return onSubmit(body);
+      }).catch(function () {
+        /* existing banner / fetch error UI */
+      }).then(function () {
+        gate.busy = false;
+        if (typeof gate.onBusy === "function") gate.onBusy(false);
+      });
+    }
+    function canSubmitGlobalCreate(input) {
+      return !!(
+        input &&
+        !input.busy &&
+        input.defaultsLoaded &&
+        !input.defaultsError &&
+        String(input.title || "").trim()
+      );
+    }
+    function nextWorkspaceFromBoardMeta(form, boardMeta, userTouchedWorkspace) {
+      if (userTouchedWorkspace) {
+        return {
+          workspaceKind: (form && form.workspaceKind) || "scratch",
+          workspacePath: String((form && form.workspacePath) || ""),
+        };
+      }
+      return {
+        workspaceKind: (boardMeta && boardMeta.default_workspace_kind) || "scratch",
+        workspacePath: String((boardMeta && boardMeta.default_workdir) || ""),
+      };
+    }
+    function workspaceFieldsForGlobalCreate(form, userTouchedWorkspace) {
+      if (!userTouchedWorkspace) return {};
+      var out = {};
+      if (form && form.workspaceKind) out.workspaceKind = form.workspaceKind;
+      if (form && form.workspacePath) out.workspacePath = form.workspacePath;
+      return out;
+    }
+    return {
+      applySuccessfulGlobalCreate: applySuccessfulGlobalCreate,
+      bindGlobalCreateSubmit: bindGlobalCreateSubmit,
+      buildGlobalPrimaryCreatePayload: buildGlobalPrimaryCreatePayload,
+      buildLaneCreatePayload: buildLaneCreatePayload,
+      canSubmitGlobalCreate: canSubmitGlobalCreate,
+      describeGlobalCreateDefaults: describeGlobalCreateDefaults,
+      nextWorkspaceFromBoardMeta: nextWorkspaceFromBoardMeta,
+      shouldActivateTaskCard: shouldActivateTaskCard,
+      submitGlobalCreate: submitGlobalCreate,
+      workspaceFieldsForGlobalCreate: workspaceFieldsForGlobalCreate,
+    };
+  })();
+}
+if (typeof module === "object" && module.exports) {
+  module.exports = HermesKanbanCreateTask;
+}
+
 (function () {
   "use strict";
 
-  const SDK = window.__HERMES_PLUGIN_SDK__;
+  const SDK = (typeof window !== "undefined" && window.__HERMES_PLUGIN_SDK__);
   if (!SDK) return;
 
   const { React } = SDK;
@@ -92,12 +269,13 @@
   // a key, and as defaults for the get*() helpers below so callers running
   // outside any React component (where there's no `t`) still get sane text.
   const FALLBACK_COLUMN_LABEL = {
-    triage: "Triage",
-    todo: "Todo",
-    ready: "Ready",
-    running: "In Progress",
-    blocked: "Blocked",
-    review: "Review",
+    triage: "Needs definition",
+    todo: "Waiting on dependencies",
+    scheduled: "Scheduled",
+    ready: "Ready to start",
+    running: "Working",
+    blocked: "Needs input",
+    review: "Ready for review",
     done: "Done",
     archived: "Archived",
   };
@@ -148,6 +326,79 @@
   }
   function getColumnHelp(t, status) {
     return tx(t, "columnHelp." + status, FALLBACK_COLUMN_HELP[status] || "");
+  }
+
+  const STALE_HEARTBEAT_SECONDS = 120;
+  const MOBILE_BREAKPOINT_PX = 768;
+  const FOCUSABLE_SELECTOR = 'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
+  const LIST_PRIORITY_STATUSES = ["blocked", "review", "running", "ready", "scheduled", "todo", "triage", "done", "archived"];
+  const {
+    bindGlobalCreateSubmit,
+    buildGlobalPrimaryCreatePayload,
+    buildLaneCreatePayload,
+    canSubmitGlobalCreate,
+    describeGlobalCreateDefaults,
+    nextWorkspaceFromBoardMeta,
+    shouldActivateTaskCard,
+    submitGlobalCreate,
+    workspaceFieldsForGlobalCreate,
+  } = HermesKanbanCreateTask;
+
+  function nowSeconds() { return Math.floor(Date.now() / 1000); }
+  function isStaleRunning(task, now) {
+    if (!task || task.status !== "running") return false;
+    if (!task.last_heartbeat_at) return true;
+    return now - task.last_heartbeat_at > STALE_HEARTBEAT_SECONDS;
+  }
+  function attentionKind(task, now) {
+    if (task.status === "blocked") return "blocked";
+    if (task.status === "review") return "review";
+    if (task.status === "running") return isStaleRunning(task, now) ? "stale" : "running";
+    return null;
+  }
+  function attentionCounts(tasks, now) {
+    const counts = { blocked: 0, review: 0, running: 0, stale: 0 };
+    for (const task of tasks || []) {
+      const kind = attentionKind(task, now);
+      if (kind) counts[kind] += 1;
+    }
+    return counts;
+  }
+  function flattenBoardTasks(board) {
+    if (!board || !board.columns) return [];
+    const out = [];
+    for (const col of board.columns) {
+      for (const task of col.tasks || []) out.push(task);
+    }
+    return out;
+  }
+  function listSections(board) {
+    const byName = {};
+    for (const col of (board && board.columns) || []) byName[col.name] = col.tasks || [];
+    const seen = {};
+    const sections = [];
+    for (let i = 0; i < LIST_PRIORITY_STATUSES.length; i++) {
+      const name = LIST_PRIORITY_STATUSES[i];
+      if (byName[name]) {
+        sections.push({ name: name, tasks: byName[name] });
+        seen[name] = true;
+      }
+    }
+    for (const col of (board && board.columns) || []) {
+      if (!seen[col.name]) sections.push({ name: col.name, tasks: col.tasks || [] });
+    }
+    return sections;
+  }
+  function parseTaskDeepLink() {
+    if (typeof window === "undefined") return null;
+    const hash = window.location.hash || "";
+    const hashQuery = hash.indexOf("?") >= 0 ? hash.slice(hash.indexOf("?")) : "";
+    const id = new URLSearchParams(window.location.search || hashQuery).get("task");
+    return id && /^t_[a-z0-9]+$/i.test(id) ? id : null;
+  }
+  function resolveLayoutMode(width, override) {
+    if (override) return override;
+    return width < MOBILE_BREAKPOINT_PX ? "list" : "board";
   }
   function getDestructiveConfirm(t, status, count) {
     const key = DESTRUCTIVE_KEYS[status];
@@ -605,8 +856,20 @@
     const kanbanDialogs = useKanbanDialogs(t);
     const [board, setBoard] = useState(() => readSelectedBoard() || null);
     const [boardList, setBoardList] = useState([]);      // [{slug, name, counts, ...}]
+    const [boardListLoaded, setBoardListLoaded] = useState(false);
+    const [boardListError, setBoardListError] = useState(false);
     const [showNewBoard, setShowNewBoard] = useState(false);
     const [showBoardSettings, setShowBoardSettings] = useState(false);
+    const [showAdvancedControls, setShowAdvancedControls] = useState(false);
+    const [globalCreate, setGlobalCreate] = useState(false);
+    const [attention, setAttention] = useState([]);
+    const [layoutOverride, setLayoutOverride] = useState(null);
+    const [viewportWidth, setViewportWidth] = useState(function () {
+      return (typeof window === "undefined") ? 1280 : window.innerWidth;
+    });
+    const [wsDisconnected, setWsDisconnected] = useState(false);
+    const searchRef = useRef(null);
+    const lastCardFocusRef = useRef(null);
 
     const [kanbanBoard, setKanbanBoard] = useState(null);  // the grid data
     // Alias so the rest of the function can keep using `board` semantically
@@ -628,7 +891,7 @@
     const [laneByProfile, setLaneByProfile] = useState(true);
     const [configApplied, setConfigApplied] = useState(false);
 
-    const [selectedTaskId, setSelectedTaskId] = useState(null);
+    const [selectedTaskId, setSelectedTaskId] = useState(function () { return parseTaskDeepLink(); });
     const [selectedIds, setSelectedIds] = useState(() => new Set());
     const [lastSelectedId, setLastSelectedId] = useState(null);
     const [failedIds, setFailedIds] = useState(() => new Set());
@@ -687,6 +950,7 @@
           const boards = (data && data.boards) || [];
           const storedBoard = readSelectedBoard();
           setBoardList(boards);
+          setBoardListError(false);
           if (!storedBoard && !board && data && data.current) {
             setBoard(data.current);
             return;
@@ -699,7 +963,8 @@
             writeSelectedBoard("default");
           }
         })
-        .catch(function () { /* non-fatal */ });
+        .catch(function () { setBoardListError(true); })
+        .finally(function () { setBoardListLoaded(true); });
     }, [board]);
 
     useEffect(function () { loadBoardList(); }, [loadBoardList]);
@@ -747,7 +1012,7 @@
           let ws;
           try { ws = new WebSocket(url); } catch (_e) { return; }
           wsRef.current = ws;
-          ws.onopen = function () { wsBackoffRef.current = 1000; };
+          ws.onopen = function () { wsBackoffRef.current = 1000; setWsDisconnected(false); };
           ws.onmessage = function (ev) {
             try {
               const msg = JSON.parse(ev.data);
@@ -767,6 +1032,7 @@
           };
           ws.onclose = function (ev) {
             if (wsClosedRef.current) return;
+            setWsDisconnected(true);
             if (ev && ev.code === 1008) {
               setError(tx(t, "wsAuthFailed",
                 "WebSocket auth failed — reload the page to refresh the session token."));
@@ -799,6 +1065,11 @@
       const filterTask = function (t) {
         if (tenantFilter && t.tenant !== tenantFilter) return false;
         if (assigneeFilter && t.assignee !== assigneeFilter) return false;
+        if (attention.length > 0) {
+          const now = nowSeconds();
+          const kind = attentionKind(t, now);
+          if (!kind || attention.indexOf(kind) === -1) return false;
+        }
         if (q) {
           const hay = `${t.id} ${t.title || ""} ${t.body || ""} ${t.result || ""} ${t.latest_summary || ""} ${t.assignee || ""} ${t.tenant || ""}`.toLowerCase();
           if (hay.indexOf(q) === -1) return false;
@@ -810,7 +1081,53 @@
           return Object.assign({}, col, { tasks: col.tasks.filter(filterTask) });
         }),
       });
-    }, [boardData, tenantFilter, assigneeFilter, search]);
+    }, [boardData, tenantFilter, assigneeFilter, search, attention]);
+
+    useEffect(function () {
+      function onResize() { setViewportWidth(window.innerWidth); }
+      window.addEventListener("resize", onResize);
+      return function () { window.removeEventListener("resize", onResize); };
+    }, []);
+
+    const layout = resolveLayoutMode(viewportWidth, layoutOverride);
+    const facetTasks = flattenBoardTasks(boardData);
+    const chips = attentionCounts(facetTasks, nowSeconds());
+    const hasFilters = attention.length > 0 || !!search.trim() || !!tenantFilter || !!assigneeFilter;
+    const filteredCount = flattenBoardTasks(filteredBoard).length;
+    const totalCount = facetTasks.length;
+
+    const openTask = useCallback(function (id) {
+      lastCardFocusRef.current = id;
+      setSelectedTaskId(id);
+    }, []);
+
+    useEffect(function () {
+      function onKey(event) {
+        const target = event.target;
+        const typing = target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+        if ((event.key === "/" || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f")) && !typing) {
+          event.preventDefault();
+          if (searchRef.current) searchRef.current.focus();
+          return;
+        }
+        if (event.key !== "Escape") return;
+        if (globalCreate) { setGlobalCreate(false); return; }
+        if (selectedTaskId) {
+          setSelectedTaskId(null);
+          const id = lastCardFocusRef.current;
+          if (id) {
+            const el = document.querySelector("[data-task-id=\"" + id + "\"]");
+            if (el && el.focus) el.focus();
+          }
+          return;
+        }
+        if (selectedIds.size > 0) { setSelectedIds(new Set()); return; }
+        if (search.trim()) { setSearch(""); return; }
+        if (attention.length > 0) setAttention([]);
+      }
+      window.addEventListener("keydown", onKey);
+      return function () { window.removeEventListener("keydown", onKey); };
+    }, [attention.length, globalCreate, search, selectedIds.size, selectedTaskId]);
 
     // --- actions ------------------------------------------------------------
     // Performs the actual move (optimistic UI + PATCH) once any required
@@ -1237,8 +1554,11 @@
 
     // --- render -------------------------------------------------------------
     if (loading && !boardData) {
-      return h("div", { className: "p-8 text-sm text-muted-foreground" },
-        tx(t, "loading", "Loading Kanban board…"));
+      return h("div", {
+        className: "p-8 text-sm text-muted-foreground",
+        role: "status",
+        "aria-live": "polite",
+      }, tx(t, "loading", "Loading Kanban board…"));
     }
     if (error && !boardData) {
       return h(Card, null,
@@ -1248,12 +1568,21 @@
           h("div", { className: "text-xs text-muted-foreground mt-2" },
             tx(t, "loadFailedHint",
               "The backend auto-creates kanban.db on first read. If this persists, check the dashboard logs.")),
+          h(Button, { className: "mt-3", size: "sm", onClick: loadBoard },
+            tx(t, "retry", "Retry")),
         ),
       );
     }
     if (!filteredBoard) return null;
 
     const renderMd = !config || config.render_markdown !== false;
+    const currentBoardMeta = boardList.find(function (item) { return item.slug === board; }) || null;
+    const chipDefs = [
+      { id: "blocked", label: tx(t, "chipBlocked", "Needs input") },
+      { id: "review", label: tx(t, "chipReview", "Ready for review") },
+      { id: "running", label: tx(t, "chipRunning", "Working") },
+      { id: "stale", label: tx(t, "chipStale", "Stale") },
+    ];
 
     return h(ErrorBoundary, null,
       h("div", { className: "hermes-kanban flex flex-col gap-4" },
@@ -1273,19 +1602,68 @@
           },
         }) : null,
         showBoardSettings ? h(BoardSettingsDialog, {
-          board: boardList.find(function (item) { return item.slug === board; })
-            || { slug: board },
+          board: currentBoardMeta || { slug: board },
           onCancel: function () { setShowBoardSettings(false); },
           onSave: function (payload) {
             return updateBoard(board, payload).then(function () { setShowBoardSettings(false); });
           },
         }) : null,
-        h(OrchestrationPanel, null),
-        h(AttentionStrip, {
-          boardData,
-          onOpen: setSelectedTaskId,
-        }),
-        h(BoardToolbar, {
+        wsDisconnected ? h("div", {
+          className: "hermes-kanban-offline",
+          role: "status",
+        }, tx(t, "updatesPaused", "Updates paused"), " · ",
+          h("button", { type: "button", className: "hermes-kanban-retry", onClick: loadBoard },
+            tx(t, "retry", "Retry"))) : null,
+        h("div", { className: "hermes-kanban-focus-chips", role: "toolbar", "aria-label": tx(t, "attention", "Attention") },
+          chipDefs.map(function (chip) {
+            const on = attention.indexOf(chip.id) >= 0;
+            return h("button", {
+              key: chip.id,
+              type: "button",
+              className: cn("hermes-kanban-chip", on ? "hermes-kanban-chip--on" : ""),
+              "aria-pressed": on,
+              onClick: function () {
+                setAttention(function (prev) {
+                  return prev.indexOf(chip.id) >= 0
+                    ? prev.filter(function (id) { return id !== chip.id; })
+                    : prev.concat([chip.id]);
+                });
+              },
+            }, chip.label, " ", chips[chip.id] || 0);
+          }),
+        ),
+        h("div", { className: "hermes-kanban-primary-row" },
+          h(Input, {
+            ref: searchRef,
+            placeholder: tx(t, "filterCards", "Filter cards…"),
+            value: search,
+            onChange: function (e) { setSearch(e.target.value); },
+            className: "w-56 h-8",
+            "aria-label": tx(t, "search", "Search"),
+          }),
+          h(Button, { size: "sm", onClick: function () { setGlobalCreate(true); } },
+            tx(t, "newTask", "New task")),
+          h("div", { className: "hermes-kanban-layout-toggle", role: "group", "aria-label": tx(t, "layout", "Layout") },
+            h("button", {
+              type: "button",
+              className: cn("hermes-kanban-chip", layout === "list" ? "hermes-kanban-chip--on" : ""),
+              "aria-pressed": layout === "list",
+              onClick: function () { setLayoutOverride("list"); },
+            }, tx(t, "listView", "List")),
+            h("button", {
+              type: "button",
+              className: cn("hermes-kanban-chip", layout === "board" ? "hermes-kanban-chip--on" : ""),
+              "aria-pressed": layout === "board",
+              onClick: function () { setLayoutOverride("board"); },
+            }, tx(t, "boardView", "Board")),
+          ),
+          h(Button, {
+            size: "sm",
+            onClick: function () { setShowAdvancedControls(function (v) { return !v; }); },
+          }, tx(t, "more", "More")),
+        ),
+        showAdvancedControls ? h(OrchestrationPanel, null) : null,
+        showAdvancedControls ? h(BoardToolbar, {
           board: boardData,
           tenantFilter, setTenantFilter,
           assigneeFilter, setAssigneeFilter,
@@ -1298,6 +1676,10 @@
               .catch(function (e) { setError(String(e.message || e)); });
           },
           onRefresh: loadBoard,
+        }) : null,
+        h(AttentionStrip, {
+          boardData,
+          onOpen: openTask,
         }),
        selectedIds.size > 0 ? h(BulkActionBar, {
          count: selectedIds.size,
@@ -1307,14 +1689,48 @@
          onSelectAllVisible: selectAllVisible,
          onDelete: deleteSelected,
        }) : null,
-        error ? h("div", { className: "text-xs text-destructive px-2" }, error) : null,
+        error ? h("div", { className: "text-xs text-destructive px-2" },
+          error, " ",
+          h("button", { type: "button", className: "hermes-kanban-retry", onClick: loadBoard },
+            tx(t, "retry", "Retry"))) : null,
         h(KanbanDialogs, {
           dialogProps: kanbanDialogs.dialogProps,
           dialogState: kanbanDialogs.dialogState,
         }),
-        h(BoardColumns, {
+        globalCreate ? h(GlobalCreateDialog, {
+          currentBoardMeta: currentBoardMeta,
+          workspaceDefaultsReady: boardListLoaded,
+          workspaceDefaultsError: boardListError,
+          allTasks: boardData.columns.reduce(function (acc, c) { return acc.concat(c.tasks); }, []),
+          onSubmit: bindGlobalCreateSubmit(createTask, {
+            closeDialog: function () { setGlobalCreate(false); },
+            openTask: openTask,
+          }),
+          onCancel: function () { setGlobalCreate(false); },
+        }) : null,
+        totalCount === 0 ? h("div", { className: "hermes-kanban-empty-board" },
+          h("p", null, tx(t, "emptyBoardHint", "This board is a dispatcher queue. Create a first task to start work.")),
+          h(Button, { size: "sm", onClick: function () { setGlobalCreate(true); } },
+            tx(t, "createFirstTask", "Create first task")),
+        ) : hasFilters && filteredCount === 0 ? h("div", { className: "hermes-kanban-empty-board" },
+          h("p", null, tx(t, "noMatch", "No tasks match these filters")),
+          h(Button, {
+            size: "sm",
+            onClick: function () {
+              setSearch(""); setTenantFilter(""); setAssigneeFilter(""); setAttention([]);
+            },
+          }, tx(t, "clearFilters", "Clear filters")),
+        ) : layout === "list" ? h(FocusList, {
           board: filteredBoard,
-          boardMeta: boardList.find(function (item) { return item.slug === board; }) || null,
+          selectedIds: selectedIds,
+          failedIds: failedIds,
+          toggleSelected: toggleSelected,
+          toggleRange: toggleRange,
+          onOpen: openTask,
+          onMove: moveTask,
+        }) : h(BoardColumns, {
+          board: filteredBoard,
+          boardMeta: currentBoardMeta,
           laneByProfile,
           selectedIds,
           failedIds,
@@ -1328,15 +1744,22 @@
           onMoveSelected: moveSelected,
           onDelete: deleteTask,
           onDeleteSelected: deleteSelected,
-          onOpen: setSelectedTaskId,
+          onOpen: openTask,
           onCreate: createTask,
           allTasks: boardData.columns.reduce(function (acc, c) { return acc.concat(c.tasks); }, []),
         }),
         selectedTaskId ? h(TaskDrawer, {
           taskId: selectedTaskId,
           boardSlug: board,
-          onClose: function () { setSelectedTaskId(null); },
-          onOpenTask: setSelectedTaskId,
+          onClose: function () {
+            setSelectedTaskId(null);
+            const id = lastCardFocusRef.current;
+            if (id) {
+              const el = document.querySelector("[data-task-id=\"" + id + "\"]");
+              if (el && el.focus) el.focus();
+            }
+          },
+          onOpenTask: openTask,
           onRefresh: loadBoard,
           renderMarkdown: renderMd,
           allTasks: boardData.columns.reduce(function (acc, c) { return acc.concat(c.tasks); }, []),
@@ -3032,7 +3455,7 @@
       props.onOpen(t.id);
     };
     const handleKeyDown = function (e) {
-      if (e.key === "Enter" || e.key === " ") {
+      if (shouldActivateTaskCard(e)) {
         e.preventDefault();
         props.onOpen(t.id);
       }
@@ -3152,6 +3575,331 @@
     );
   }
 
+  function FocusList(props) {
+    const { t } = useI18n();
+    const sections = listSections(props.board).filter(function (section) {
+      return section.tasks && section.tasks.length > 0;
+    });
+    return h("div", { className: "hermes-kanban-list", role: "list" },
+      sections.map(function (section) {
+        return h("section", {
+          key: section.name,
+          className: "hermes-kanban-list-section",
+          "aria-label": getColumnLabel(t, section.name),
+        },
+          h("h3", { className: "hermes-kanban-list-head" },
+            getColumnLabel(t, section.name),
+            " ",
+            h("span", { className: "hermes-kanban-list-count" }, section.tasks.length)),
+          section.tasks.map(function (tk) {
+            return h(TaskCard, {
+              key: tk.id, task: tk,
+              selected: props.selectedIds.has(tk.id),
+              failed: props.failedIds && props.failedIds.has(tk.id),
+              draggingTaskId: null,
+              toggleSelected: props.toggleSelected,
+              toggleRange: props.toggleRange,
+              onOpen: props.onOpen,
+            });
+          }),
+        );
+      }),
+    );
+  }
+
+  function GlobalCreateDialog(props) {
+    const { t } = useI18n();
+    const [title, setTitle] = useState("");
+    const [bodyText, setBodyText] = useState("");
+    const [destination, setDestination] = useState("ready");
+    const [assignee, setAssignee] = useState("");
+    const [parked, setParked] = useState(false);
+    const [priority, setPriority] = useState(0);
+    const [parent, setParent] = useState("");
+    const [skills, setSkills] = useState("");
+    const defaultWorkspaceKind = (props.currentBoardMeta && props.currentBoardMeta.default_workspace_kind) || "scratch";
+    const defaultWorkspacePath = (props.currentBoardMeta && props.currentBoardMeta.default_workdir) || "";
+    const [workspaceKind, setWorkspaceKind] = useState(defaultWorkspaceKind);
+    const [workspacePath, setWorkspacePath] = useState(defaultWorkspacePath);
+    const [workspaceTouched, setWorkspaceTouched] = useState(false);
+    const [goalMode, setGoalMode] = useState(false);
+    const [goalMaxTurns, setGoalMaxTurns] = useState("");
+    const [busy, setBusy] = useState(false);
+    const busyGateRef = useRef({ busy: false, onBusy: setBusy });
+    const dialogRef = useRef(null);
+    const [orch, setOrch] = useState(null);
+    const [orchError, setOrchError] = useState(false);
+
+    useEffect(function () {
+      SDK.fetchJSON(`${API}/orchestration`).then(function (res) {
+        setOrch(res || {});
+        setOrchError(false);
+      }).catch(function () { setOrchError(true); });
+    }, []);
+
+    useEffect(function () {
+      var next = nextWorkspaceFromBoardMeta(
+        { workspaceKind: workspaceKind, workspacePath: workspacePath },
+        props.currentBoardMeta,
+        workspaceTouched
+      );
+      if (next.workspaceKind !== workspaceKind) setWorkspaceKind(next.workspaceKind);
+      if (next.workspacePath !== workspacePath) setWorkspacePath(next.workspacePath);
+    }, [defaultWorkspaceKind, defaultWorkspacePath, workspaceTouched]);
+
+    useEffect(function () {
+      const previousFocus = document.activeElement;
+      const dialog = dialogRef.current;
+      const initialFocus = dialog && dialog.querySelector("#hermes-kanban-global-create-title-input");
+      if (initialFocus && typeof initialFocus.focus === "function") initialFocus.focus();
+
+      const containFocus = function (event) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          props.onCancel();
+          return;
+        }
+        if (event.key !== "Tab" || !dialog) return;
+        const focusable = Array.prototype.filter.call(
+          dialog.querySelectorAll(FOCUSABLE_SELECTOR),
+          function (element) { return !element.disabled && element.getAttribute("aria-hidden") !== "true"; }
+        );
+        if (!focusable.length) {
+          event.preventDefault();
+          dialog.focus();
+          return;
+        }
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      };
+
+      document.addEventListener("keydown", containFocus);
+      return function () {
+        document.removeEventListener("keydown", containFocus);
+        if (previousFocus && typeof previousFocus.focus === "function") previousFocus.focus();
+      };
+    }, []);
+
+    const defaults = {
+      loaded: !!(props.workspaceDefaultsReady && orch),
+      error: !!(props.workspaceDefaultsError || orchError),
+      resolvedDefaultAssignee: (orch && orch.resolved_default_assignee) || "default",
+      workspaceKind: defaultWorkspaceKind,
+      workspacePath: defaultWorkspacePath,
+    };
+    const view = describeGlobalCreateDefaults(defaults);
+
+    const submit = function () {
+      if (!canSubmitGlobalCreate({
+        busy: busyGateRef.current.busy,
+        defaultsLoaded: view.loaded,
+        defaultsError: defaults.error,
+        title: title,
+      })) return;
+      const skillList = skills.split(",").map(function (s) { return s.trim(); }).filter(function (s) { return s.length > 0; });
+      const input = { title: title, body: bodyText, triage: destination === "triage", parked: parked };
+      if (parked || assignee.trim()) input.assignee = parked ? "" : assignee.trim();
+      if (Number(priority)) input.priority = Number(priority);
+      if (parent) input.parents = [parent];
+      if (skillList.length) input.skills = skillList;
+      Object.assign(input, workspaceFieldsForGlobalCreate({
+        workspaceKind: workspaceKind,
+        workspacePath: workspacePath.trim(),
+      }, workspaceTouched));
+      if (goalMode) {
+        input.goalMode = true;
+        const gmt = parseInt(goalMaxTurns, 10);
+        if (Number.isFinite(gmt) && gmt > 0) input.goalMaxTurns = gmt;
+      }
+      const body = buildGlobalPrimaryCreatePayload(input, defaults);
+      if (!body) return;
+      submitGlobalCreate(props.onSubmit, body, busyGateRef.current);
+    };
+
+    const fieldLabel = function (text, hint, htmlFor) {
+      return h(Label, { className: "text-xs", htmlFor: htmlFor }, text,
+        hint ? h("span", { className: "text-muted-foreground" }, " ", hint) : null);
+    };
+
+    return h("div", {
+      className: "hermes-kanban-dialog-backdrop",
+      onClick: function (e) { if (e.target === e.currentTarget) props.onCancel(); },
+      onKeyDown: function (e) { if (e.key === "Escape") props.onCancel(); },
+    },
+      h("form", {
+        ref: dialogRef,
+        className: "hermes-kanban-dialog hermes-kanban-create-dialog",
+        role: "dialog",
+        "aria-modal": true,
+        "aria-labelledby": "hermes-kanban-global-create-title",
+        tabIndex: -1,
+        onSubmit: function (e) { e.preventDefault(); submit(); },
+      },
+        h("div", { id: "hermes-kanban-global-create-title", className: "hermes-kanban-dialog-title" }, tx(t, "newTask", "New task")),
+        h("p", { className: "hermes-kanban-dispatch", role: "status" }, view.statusText),
+        h("div", { className: "flex flex-col gap-3" },
+          h("div", { className: "flex flex-col gap-1" },
+            fieldLabel(tx(t, "taskTitleLabel", "Title"), null, "hermes-kanban-global-create-title-input"),
+            h("textarea", {
+              id: "hermes-kanban-global-create-title-input",
+              value: title,
+              onChange: function (e) { setTitle(e.target.value); },
+              onKeyDown: function (e) {
+                if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); }
+              },
+              placeholder: tx(t, "taskTitlePlaceholder", "New task title…"),
+              autoFocus: true,
+              className: "text-sm min-h-[3rem] max-h-48 resize-y w-full border border-input bg-transparent px-2 py-1 rounded-md focus:outline-none focus:ring-2 focus:ring-ring",
+              rows: 3,
+            }),
+          ),
+          h("div", { className: "flex flex-col gap-1" },
+            fieldLabel(tx(t, "outcomeLabel", "Outcome / context"), tx(t, "optional", "(optional)"), "hermes-kanban-global-create-outcome"),
+            h("textarea", {
+              id: "hermes-kanban-global-create-outcome",
+              value: bodyText,
+              onChange: function (e) { setBodyText(e.target.value); },
+              placeholder: tx(t, "descPlaceholder", "What should be true when this is done?"),
+              className: "text-sm min-h-[2.5rem] resize-y w-full border border-input bg-transparent px-2 py-1 rounded-md",
+              rows: 2,
+            }),
+          ),
+          h("div", { className: "flex gap-2" },
+            h("div", { className: "flex flex-col gap-1 flex-1" },
+              fieldLabel(tx(t, "destination", "Destination"), null, "hermes-kanban-global-create-destination"),
+              h(Select, Object.assign({
+                id: "hermes-kanban-global-create-destination",
+                value: destination,
+                className: "h-8 text-sm",
+              }, selectChangeHandler(setDestination)),
+                h(SelectOption, { value: "ready" }, getColumnLabel(t, "ready")),
+                h(SelectOption, { value: "triage" }, getColumnLabel(t, "triage")),
+              ),
+            ),
+            h("div", { className: "flex flex-col gap-1 flex-1" },
+              fieldLabel(tx(t, "assigneeLabel", "Assignee"), null, "hermes-kanban-global-create-assignee"),
+              h(Input, {
+                id: "hermes-kanban-global-create-assignee",
+                value: parked ? "" : assignee,
+                onChange: function (e) {
+                  setParked(false);
+                  setAssignee(e.target.value);
+                },
+                placeholder: view.assigneeLabel,
+                className: "h-8 text-sm",
+                disabled: parked,
+                autoCapitalize: "none",
+                autoCorrect: "off",
+                spellCheck: false,
+              }),
+              h("label", { className: "flex items-center gap-1.5 text-xs cursor-pointer" },
+                h("input", {
+                  type: "checkbox",
+                  checked: parked,
+                  onChange: function (e) { setParked(!!e.target.checked); },
+                }),
+                tx(t, "parkWithoutDispatch", "Park without dispatch"),
+              ),
+            ),
+          ),
+          h("details", { className: "hermes-kanban-advanced" },
+            h("summary", null, tx(t, "advanced", "Advanced")),
+            h("div", { className: "flex flex-col gap-3 mt-2" },
+              h("div", { className: "flex flex-col gap-1 w-20" },
+                fieldLabel(tx(t, "priority", "Priority"), null, "hermes-kanban-global-create-priority"),
+                h(Input, {
+                  id: "hermes-kanban-global-create-priority",
+                  type: "number",
+                  value: priority,
+                  onChange: function (e) { setPriority(e.target.value); },
+                  className: "h-8 text-sm",
+                }),
+              ),
+              h("div", { className: "flex flex-col gap-1" },
+                fieldLabel(tx(t, "skillsLabel", "Skills"), null, "hermes-kanban-global-create-skills"),
+                h(Input, {
+                  id: "hermes-kanban-global-create-skills",
+                  value: skills,
+                  onChange: function (e) { setSkills(e.target.value); },
+                  className: "h-8 text-sm",
+                }),
+              ),
+              h("div", { className: "flex flex-col gap-1" },
+                fieldLabel(tx(t, "workspace", "Workspace"), null, "hermes-kanban-global-create-workspace"),
+                h(Select, Object.assign({
+                  id: "hermes-kanban-global-create-workspace",
+                  value: workspaceKind,
+                  className: "h-8 text-sm",
+                }, selectChangeHandler(function (value) {
+                  setWorkspaceTouched(true);
+                  setWorkspaceKind(value);
+                })),
+                  h(SelectOption, { value: "scratch" }, tx(t, "workspaceScratch", "Temporary — deleted on completion")),
+                  h(SelectOption, { value: "worktree" }, tx(t, "workspaceWorktree", "Git worktree — preserved")),
+                  h(SelectOption, { value: "dir" }, tx(t, "workspaceDir", "Directory — preserved")),
+                ),
+                workspaceKind !== "scratch" ? h(Input, {
+                  "aria-label": tx(t, "workspacePath", "Workspace path"),
+                  value: workspacePath,
+                  onChange: function (e) {
+                    setWorkspaceTouched(true);
+                    setWorkspacePath(e.target.value);
+                  },
+                  className: "h-8 text-sm mt-1",
+                }) : null,
+              ),
+              h("div", { className: "flex flex-col gap-1" },
+                fieldLabel(tx(t, "parentLabel", "Parent task"), null, "hermes-kanban-global-create-parent"),
+                h(Select, Object.assign({
+                  id: "hermes-kanban-global-create-parent",
+                  value: parent,
+                  className: "h-8 text-sm",
+                }, selectChangeHandler(setParent)),
+                  h(SelectOption, { value: "" }, tx(t, "noParent", "— no parent —")),
+                  (props.allTasks || []).map(function (task) {
+                    return h(SelectOption, { key: task.id, value: task.id },
+                      `${task.id} — ${(task.title || "").slice(0, 50)}`);
+                  }),
+                ),
+              ),
+              h("label", { className: "flex items-center gap-1.5 text-xs cursor-pointer" },
+                h("input", {
+                  type: "checkbox",
+                  checked: goalMode,
+                  onChange: function (e) { setGoalMode(!!e.target.checked); },
+                }),
+                tx(t, "goalMode", "goal mode"),
+              ),
+              goalMode ? h(Input, {
+                "aria-label": tx(t, "goalMaxTurns", "Goal mode maximum turns"),
+                type: "number",
+                value: goalMaxTurns,
+                onChange: function (e) { setGoalMaxTurns(e.target.value); },
+                className: "h-8 text-sm w-44",
+              }) : null,
+            ),
+          ),
+        ),
+        h("div", { className: "hermes-kanban-dialog-actions" },
+          h(Button, { type: "button", onClick: props.onCancel, size: "sm" },
+            tx(t, "cancel", "Cancel")),
+          h(Button, {
+            type: "submit",
+            size: "sm",
+            disabled: !title.trim() || busy || !view.loaded || defaults.error,
+          }, tx(t, "create", "Create")),
+        ),
+      ),
+    );
+  }
+
   // -------------------------------------------------------------------------
   // Create-task dialog (modal, with parent selector)
   //
@@ -3186,35 +3934,24 @@
     const submit = function () {
       const trimmed = title.trim();
       if (!trimmed) return;
-      const body = {
-        title: trimmed,
-        assignee: assignee.trim() || null,
-        priority: Number(priority) || 0,
-        triage: props.columnName === "triage",
-      };
-      if (parent) body.parents = [parent];
-      // Parse comma-separated skills into a clean list. Blank = no
-      // extras (omit key so backend leaves it null). The dispatcher
-      // always auto-loads kanban-worker; these are extras on top.
       const skillList = skills
         .split(",")
         .map(function (s) { return s.trim(); })
         .filter(function (s) { return s.length > 0; });
-      if (skillList.length > 0) body.skills = skillList;
-      // Only send workspace_kind when it's non-default. Keeps the request
-      // shape small and interoperable with older dispatcher versions.
-      if (workspaceKind && workspaceKind !== "scratch") {
-        body.workspace_kind = workspaceKind;
-      }
-      const wpTrim = workspacePath.trim();
-      if (wpTrim) body.workspace_path = wpTrim;
-      // Goal-mode toggle. Only send the keys when enabled so the request
-      // shape stays small and old dispatchers ignore it cleanly.
-      if (goalMode) {
-        body.goal_mode = true;
-        const gmt = parseInt(goalMaxTurns, 10);
-        if (Number.isFinite(gmt) && gmt > 0) body.goal_max_turns = gmt;
-      }
+      const gmt = parseInt(goalMaxTurns, 10);
+      const body = buildLaneCreatePayload({
+        title: trimmed,
+        columnName: props.columnName,
+        assignee: assignee,
+        priority: Number(priority) || 0,
+        parents: parent ? [parent] : undefined,
+        skills: skillList,
+        workspaceKind: workspaceKind,
+        workspacePath: workspacePath.trim(),
+        goalMode: goalMode,
+        goalMaxTurns: Number.isFinite(gmt) && gmt > 0 ? gmt : undefined,
+      });
+      if (!body) return;
       props.onSubmit(body);
       setTitle(""); setAssignee(""); setPriority(0); setParent(""); setSkills("");
       setWorkspaceKind(defaultWorkspaceKind); setWorkspacePath(defaultWorkspacePath);
@@ -3283,7 +4020,11 @@
                 spellCheck: false,
               }),
             ),
-            h("div", { className: "flex flex-col gap-1 w-20" },
+          ),
+          h("details", { className: "hermes-kanban-advanced" },
+            h("summary", null, tx(t, "advanced", "Advanced")),
+            h("div", { className: "flex flex-col gap-3 mt-2" },
+          h("div", { className: "flex flex-col gap-1 w-20" },
               fieldLabel(tx(t, "priority", "Priority")),
               h(Input, {
                 type: "number",
@@ -3294,7 +4035,6 @@
                 title: "Priority. Higher-priority tasks are claimed first by the dispatcher. 0 = default.",
               }),
             ),
-          ),
           h("div", { className: "flex flex-col gap-1" },
             fieldLabel(tx(t, "skillsLabel", "Skills"),
               tx(t, "skillsLabelHint", "(optional, comma-separated)")),
@@ -3372,6 +4112,8 @@
               title: "Turn budget for the goal loop. Blank = backend default (20).",
               min: 1,
             }) : null,
+          ),
+            ),
           ),
         ),
         h("div", { className: "hermes-kanban-dialog-actions" },
@@ -4001,16 +4743,6 @@
           );
         }),
       ) : null,
-      h(AttachmentsSection, {
-        attachments: attachments,
-        boardSlug: props.boardSlug,
-        onUpload: props.onUpload,
-        onDelete: props.onDeleteAttachment,
-        uploadBusy: props.uploadBusy,
-        uploadErr: props.uploadErr,
-        i18n: i18n,
-        requestDialog: props.requestDialog,
-      }),
       h("div", { className: "hermes-kanban-section" },
         h("div", { className: "hermes-kanban-section-head" },
           `${tx(i18n, "comments", "Comments")} (${comments.length})`),
@@ -4028,6 +4760,18 @@
               );
             }),
       ),
+      h("details", { className: "hermes-kanban-advanced" },
+        h("summary", null, tx(i18n, "advanced", "Advanced")),
+      h(AttachmentsSection, {
+        attachments: attachments,
+        boardSlug: props.boardSlug,
+        onUpload: props.onUpload,
+        onDelete: props.onDeleteAttachment,
+        uploadBusy: props.uploadBusy,
+        uploadErr: props.uploadErr,
+        i18n: i18n,
+        requestDialog: props.requestDialog,
+      }),
       h("div", { className: "hermes-kanban-section" },
         h("div", { className: "hermes-kanban-section-head" },
           `${tx(i18n, "events", "Events")} (${events.length})`),
@@ -4075,6 +4819,7 @@
       ),
       h(WorkerLogSection, { taskId: t.id, boardSlug: props.boardSlug }),
       h(RunHistorySection, { runs: props.data.runs || [] }),
+      ),
     );
   }
 

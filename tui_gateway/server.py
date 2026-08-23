@@ -1157,8 +1157,25 @@ def _schedule_ws_orphan_reap(sid: str) -> None:
         with _session_resume_lock:
             current = _sessions.get(sid)
             if not _ws_session_is_orphaned(current):
-                return
-            if _session_has_active_delegations(sid, current):
+                # Mid-turn sessions are not orphaned (`running=True`), so a
+                # detached clarify would otherwise stay parked until timeout.
+                # Cancel only while the drop sentinel is still bound — a
+                # reconnect during the grace window rebinds a live transport
+                # and must keep the prompt. Then re-arm so the turn is
+                # rechecked after it unwinds, including ticks with no prompt.
+                still_detached = (
+                    current is not None
+                    and current.get("transport") is _detached_ws_transport
+                    and not current.get("_finalized")
+                )
+                if still_detached and _session_pending_kind(sid):
+                    _clear_pending(sid)
+                    reschedule = True
+                elif still_detached and current.get("running"):
+                    reschedule = True
+                else:
+                    return
+            elif _session_has_active_delegations(sid, current):
                 reschedule = True
             else:
                 session = _pop_session_by_id(sid)
@@ -3728,7 +3745,9 @@ def _clear_pending(sid: str | None = None) -> None:
     with _prompt_lock:
         for rid, (owner_sid, ev) in list(_pending.items()):
             if sid is None or owner_sid == sid:
-                _answers[rid] = ""
+                # First-writer-wins: a racing `*.respond` already in `_answers`
+                # is the exactly-once result. Cancel only fills an absence.
+                _answers.setdefault(rid, "")
                 ev.set()
 
 
@@ -8785,11 +8804,21 @@ def _schedule_resume_hydration(
 
 
 def _session_pending_kind(sid: str) -> str:
-    for rid, (owner_sid, _ev) in list(_pending.items()):
-        if owner_sid != sid:
-            continue
-        event, _payload = _pending_prompt_payloads.get(rid, ("input.request", {}))
-        return str(event).removesuffix(".request")
+    """Return the pending prompt kind for ``sid`` from one locked snapshot.
+
+    ``_pending`` and ``_pending_prompt_payloads`` are a single registry; read
+    both while holding ``_prompt_lock`` so orphan reaping cannot observe a
+    half-registered request.  Lifecycle code takes locks in the documented
+    order: ``_session_resume_lock`` -> ``_sessions_lock`` -> ``_prompt_lock``.
+    Prompt responders never acquire a lifecycle lock while holding
+    ``_prompt_lock``, which keeps this inspection deadlock-safe.
+    """
+    with _prompt_lock:
+        for rid, (owner_sid, _ev) in _pending.items():
+            if owner_sid != sid:
+                continue
+            event, _payload = _pending_prompt_payloads.get(rid, ("input.request", {}))
+            return str(event).removesuffix(".request")
     return ""
 
 
@@ -12007,7 +12036,11 @@ def _respond(rid, params, key, *, allow_expired=False):
             if not remaining:
                 ev.set()
             return _ok(rid, {"status": "ok", "remaining": remaining})
-        _answers[r] = params.get(key, "")
+        # Cancellation and a response can both wake the waiter while its
+        # request remains in _pending.  The lifecycle lock makes the winner
+        # deterministic; never let a later response overwrite a cancellation
+        # (or another response).
+        _answers.setdefault(r, params.get(key, ""))
         ev.set()
     return _ok(rid, {"status": "ok"})
 

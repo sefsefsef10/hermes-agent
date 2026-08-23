@@ -100,6 +100,32 @@ import {
   useKanban,
   useOrchestration
 } from './ui'
+import {
+  ATTENTION_CHIPS,
+  type AttentionChip,
+  attentionCounts,
+  boardHasFilters,
+  boardSurface,
+  canSubmitCreate,
+  describeDispatch,
+  describeTaskCardA11y,
+  dismissLayer,
+  filterBoard,
+  flattenTasks,
+  globalCreateReady,
+  isCardActivateKey,
+  isSearchHotkey,
+  type LayoutMode,
+  listSections,
+  nextWorkspaceKindAfterBoardDefault,
+  parseTaskDeepLink,
+  resolveCreateAssignee,
+  resolveLayoutMode,
+  shouldResetCreateDraft,
+  toggleAttention
+} from './view-model'
+
+const GLOBAL_CREATE = '__global__'
 
 // ── optimistic board edits (reconciled by the follow-up refresh) ─────────────
 
@@ -261,10 +287,13 @@ function Card({
   const fallback = useDefaultAssignee()
   const arc = arcState(task, fallback)
 
+  const a11y = describeTaskCardA11y(task)
+
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild>
         <div
+          aria-label={a11y['aria-label']}
           className={cn(
             'group relative flex cursor-grab flex-col gap-2 rounded-md border border-(--ui-stroke-tertiary) border-l-2 bg-(--ui-bg-elevated) p-2.5',
             // Hover matches the provider-picker rows: a quiet primary fill;
@@ -273,6 +302,7 @@ function Card({
             selected && 'border-(--dt-composer-ring) bg-[color-mix(in_srgb,var(--dt-composer-ring)_7%,transparent)]',
             dragging && 'opacity-40'
           )}
+          data-task-id={task.id}
           draggable
           onClick={event => (event.metaKey || event.ctrlKey ? onToggleSelect(task.id) : onOpen(task.id))}
           onDragEnd={() => setDragging(false)}
@@ -284,7 +314,17 @@ function Card({
             event.dataTransfer.setDragImage(event.currentTarget, event.nativeEvent.offsetX, event.nativeEvent.offsetY)
             setDragging(true)
           }}
+          onKeyDown={event => {
+            if (!isCardActivateKey(event)) {
+              return
+            }
+
+            event.preventDefault()
+            onOpen(task.id)
+          }}
+          role={a11y.role}
           style={{ '--kanban-tone': meta.tone, borderLeftColor: meta.tone } as CSSProperties}
+          tabIndex={a11y.tabIndex}
         >
           {/* Machine-activity arc: animates ONLY while an agent is actually on
               the card (claimed + working; amber when the heartbeat is gone).
@@ -536,10 +576,12 @@ function Field({ children, label }: { children: ReactNode; label: string }) {
 
 function NewTaskDialog({
   onClose,
+  onOpen,
   parents,
   target
 }: {
   onClose: () => void
+  onOpen?: (id: string) => void
   parents: Array<{ id: string; title: string }>
   target: null | string
 }) {
@@ -549,7 +591,8 @@ function NewTaskDialog({
   // Title-only creates must RUN: "auto" resolves to the orchestration default
   // (ultimately the active profile), applied at create time. Never silently
   // unassigned — parking a card is the explicit choice, not the default.
-  const resolvedDefault = useOrchestration()?.resolved_default_assignee || 'default'
+  const orch = useOrchestration()
+  const resolvedDefault = orch?.resolved_default_assignee || 'default'
 
   // Board-level workspace default: a task inherits the current board's
   // configured project dir (scratch when unset, worktree in a git repo, else
@@ -561,7 +604,14 @@ function NewTaskDialog({
   const boardDefaultKind = currentBoard?.default_workspace_kind || 'scratch'
   const boardDefaultDir = currentBoard?.default_workdir || ''
 
-  const isTriage = target === 'triage'
+  const defaultsReady = globalCreateReady({
+    boardsLoaded: Boolean(boards),
+    orchestrationLoaded: Boolean(orch)
+  })
+
+  const isGlobal = target === GLOBAL_CREATE
+  const [destination, setDestination] = useState<'ready' | 'triage'>('ready')
+  const isTriage = isGlobal ? destination === 'triage' : target === 'triage'
   const [title, setTitle] = useState('')
   const [bodyText, setBodyText] = useState('')
   const [assignee, setAssignee] = useState('')
@@ -592,14 +642,20 @@ function NewTaskDialog({
     }
   })
 
+  const [draftDefaults, setDraftDefaults] = useState<{ boardDefaultKind: string; target: null | string }>({
+    boardDefaultKind,
+    target: null
+  })
+
   // Reset per open — the dialog is externally controlled (open = target set),
-  // so onOpenChange(true) never fires; key the reset off `target` (and the
-  // resolved board default, which may arrive after the first open).
+  // so onOpenChange(true) never fires. Late-arriving board workspace defaults
+  // update only the untouched workspace kind; they must not wipe typed fields.
   useEffect(() => {
-    if (target) {
+    if (shouldResetCreateDraft(draftDefaults.target, target)) {
       setTitle('')
       setBodyText('')
       setAssignee('')
+      setDestination('ready')
       setPriority('0')
       setSkills('')
       setWorkspaceKind(boardDefaultKind)
@@ -610,13 +666,24 @@ function NewTaskDialog({
       setError(null)
       setBusy(false)
       setEstimate(null)
+    } else if (target) {
+      setWorkspaceKind(kind =>
+        nextWorkspaceKindAfterBoardDefault(kind, draftDefaults.boardDefaultKind, boardDefaultKind)
+      )
     }
-  }, [target, boardDefaultKind])
+
+    setDraftDefaults(current =>
+      current.boardDefaultKind === boardDefaultKind && current.target === target
+        ? current
+        : { boardDefaultKind, target }
+    )
+  }, [boardDefaultKind, draftDefaults, target])
 
   const submit = async () => {
     const trimmed = title.trim()
+    const defaultsLoaded = isGlobal ? defaultsReady.loaded : true
 
-    if (!trimmed || !target || busy) {
+    if (!target || !canSubmitCreate({ busy, defaultsLoaded, title: trimmed })) {
       return
     }
 
@@ -629,10 +696,18 @@ function NewTaskDialog({
         .map(s => s.trim())
         .filter(Boolean)
 
+      const destStatus = isGlobal ? destination : target
+
+      const nextAssignee = resolveCreateAssignee({
+        assignee,
+        parked: assignee === PARKED,
+        resolvedDefault
+      })
+
       // create() derives status (triage flag → 'triage', else 'ready'); move to
       // the requested column when they differ, so a per-column add lands right.
       const { task, warning } = await createTask({
-        assignee: assignee === PARKED ? undefined : assignee || resolvedDefault,
+        assignee: nextAssignee,
         body: bodyText.trim() || undefined,
         goal_mode: goalMode,
         parents: parent ? [parent] : undefined,
@@ -646,8 +721,8 @@ function NewTaskDialog({
         workspace_path: workspaceKind !== 'scratch' && workspacePath.trim() ? workspacePath.trim() : undefined
       })
 
-      if (task && task.status !== target) {
-        await patchTask(task.id, { status: target })
+      if (!isGlobal && task && destStatus && task.status !== destStatus) {
+        await patchTask(task.id, { status: destStatus })
       }
 
       // Dispatcher-presence warning ("this ready task will sit idle") — not an
@@ -658,11 +733,30 @@ function NewTaskDialog({
 
       await qc.invalidateQueries({ queryKey: ['kanban', 'board'] })
       onClose()
+
+      if (task?.id) {
+        onOpen?.(task.id)
+      }
     } catch (err) {
       setError(errText(err))
       setBusy(false)
     }
   }
+
+  const dispatch = describeDispatch({
+    assignee: assignee === PARKED ? '' : assignee || resolvedDefault,
+    loaded: isGlobal ? defaultsReady.loaded : Boolean(boards),
+    parked: assignee === PARKED,
+    triage: isTriage,
+    workspaceKind,
+    workspacePath: workspacePath.trim() || boardDefaultDir
+  })
+
+  const createEnabled = canSubmitCreate({
+    busy,
+    defaultsLoaded: isGlobal ? defaultsReady.loaded : true,
+    title
+  })
 
   return (
     <Dialog onOpenChange={open => !open && onClose()} open={Boolean(target)}>
@@ -676,9 +770,12 @@ function NewTaskDialog({
           becomes a no-op and can go. */}
       <DialogContent className="w-[min(42rem,94vw)] max-w-none overflow-visible">
         <DialogHeader>
-          <DialogTitle>{target ? k.newTaskIn(columnLabel(k, target)) : k.newTask}</DialogTitle>
+          <DialogTitle>{isGlobal || !target ? k.newTask : k.newTaskIn(columnLabel(k, target))}</DialogTitle>
         </DialogHeader>
         <div className="flex max-h-[min(72vh,44rem)] flex-col gap-3 overflow-y-auto pr-0.5">
+          <p className="text-[0.75rem] text-(--ui-text-tertiary)" role="status">
+            {dispatch.sentence}
+          </p>
           <Input
             autoFocus
             onChange={event => setTitle(event.target.value)}
@@ -698,6 +795,42 @@ function NewTaskDialog({
             value={bodyText}
           />
 
+          {isGlobal && (
+            <Field label={k.destination}>
+              <Select onValueChange={value => setDestination(value as 'ready' | 'triage')} value={destination}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="ready">{columnLabel(k, 'ready')}</SelectItem>
+                  <SelectItem value="triage">{columnLabel(k, 'triage')}</SelectItem>
+                </SelectContent>
+              </Select>
+            </Field>
+          )}
+
+          <Field label={k.assignee}>
+            <Select onValueChange={v => setAssignee(v === NO_PARENT ? '' : v)} value={assignee || NO_PARENT}>
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={NO_PARENT}>{k.defaultOption(resolvedDefault)}</SelectItem>
+                {(roster?.profiles ?? [])
+                  .filter(profile => profile.name !== resolvedDefault)
+                  .map(profile => (
+                    <SelectItem key={profile.name} value={profile.name}>
+                      {profile.name}
+                    </SelectItem>
+                  ))}
+                <SelectItem value={PARKED}>{k.parkedOption}</SelectItem>
+              </SelectContent>
+            </Select>
+          </Field>
+
+          <details className="rounded-md border border-(--ui-stroke-tertiary) px-3 py-2">
+            <summary className="cursor-pointer text-[0.75rem] font-medium">{k.advanced}</summary>
+            <div className="mt-3 flex flex-col gap-3">
           <div className="grid grid-cols-2 gap-3">
             <Field label={k.priority}>
               <Input onChange={event => setPriority(event.target.value)} type="number" value={priority} />
@@ -732,25 +865,6 @@ function NewTaskDialog({
             </Field>
           )}
 
-          <Field label={k.assignee}>
-            <Select onValueChange={v => setAssignee(v === NO_PARENT ? '' : v)} value={assignee || NO_PARENT}>
-              <SelectTrigger>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={NO_PARENT}>{k.defaultOption(resolvedDefault)}</SelectItem>
-                {(roster?.profiles ?? [])
-                  .filter(profile => profile.name !== resolvedDefault)
-                  .map(profile => (
-                    <SelectItem key={profile.name} value={profile.name}>
-                      {profile.name}
-                    </SelectItem>
-                  ))}
-                <SelectItem value={PARKED}>{k.parkedOption}</SelectItem>
-              </SelectContent>
-            </Select>
-          </Field>
-
           <Field label={k.skills}>
             <Input onChange={event => setSkills(event.target.value)} placeholder={k.skillsPlaceholder} value={skills} />
           </Field>
@@ -782,6 +896,8 @@ function NewTaskDialog({
             <Switch aria-label={k.goalMode} checked={goalMode} onCheckedChange={setGoalMode} size="xs" />
             {k.goalMode}
           </label>
+            </div>
+          </details>
 
           {error && <span className="text-[0.75rem] text-destructive">{error}</span>}
         </div>
@@ -828,7 +944,7 @@ function NewTaskDialog({
           <Button onClick={onClose} variant="text">
             {k.cancel}
           </Button>
-          <Button disabled={!title.trim() || busy} onClick={() => void submit()}>
+          <Button disabled={!createEnabled} onClick={() => void submit()}>
             {busy ? k.creating : k.createTask}
           </Button>
         </DialogFooter>
@@ -1093,13 +1209,54 @@ export function KanbanBoardPage() {
     refetchInterval: 60_000
   })
 
-  const [openId, setOpenId] = useState<null | string>(null)
+  const [openId, setOpenId] = useState<null | string>(() =>
+    typeof window === 'undefined' ? null : parseTaskDeepLink(window.location.search, window.location.hash)
+  )
+
   const [addStatus, setAddStatus] = useState<null | string>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [search, setSearch] = useState('')
   const [tenant, setTenant] = useState('')
   const [assignee, setAssignee] = useState('')
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set())
+  const [attention, setAttention] = useState<AttentionChip[]>([])
+  const [layoutOverride, setLayoutOverride] = useState<LayoutMode | null>(null)
+
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window === 'undefined' ? 1280 : window.innerWidth
+  )
+
+  const [lastCardFocus, setLastCardFocus] = useState<null | string>(null)
+  const [offline, setOffline] = useState(() => typeof navigator !== 'undefined' && !navigator.onLine)
+  const searchWrapRef = useRef<HTMLDivElement>(null)
+
+  const openTask = (id: string) => {
+    setLastCardFocus(id)
+    setOpenId(id)
+  }
+
+  const restoreCardFocus = (id: null | string) => {
+    if (!id) {
+      return
+    }
+
+    document.querySelector<HTMLElement>(`[data-task-id="${id}"]`)?.focus()
+  }
+
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth)
+    const onOnline = () => setOffline(false)
+    const onOffline = () => setOffline(true)
+    window.addEventListener('resize', onResize)
+    window.addEventListener('online', onOnline)
+    window.addEventListener('offline', onOffline)
+
+    return () => {
+      window.removeEventListener('resize', onResize)
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', onOffline)
+    }
+  }, [])
 
   // A new-task request raised from outside the page (⌘⌥N, the palette row).
   // The command navigates here and parks the lane; the page picks it up on
@@ -1145,20 +1302,50 @@ export function KanbanBoardPage() {
   }, [board])
 
   useEffect(() => {
-    if (selected.size === 0) {
-      return
-    }
-
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      const target = event.target as HTMLElement | null
+
+      const typing =
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+
+      if (isSearchHotkey(event) && !typing) {
+        event.preventDefault()
+        searchWrapRef.current?.querySelector('input')?.focus()
+
+        return
+      }
+
+      if (event.key !== 'Escape') {
+        return
+      }
+
+      const layer = dismissLayer({
+        addOpen: Boolean(addStatus),
+        attention: attention.length,
+        drawerOpen: Boolean(openId),
+        search,
+        selected: selected.size
+      })
+
+      if (layer === 'create') {
+        setAddStatus(null)
+      } else if (layer === 'drawer') {
+        setOpenId(null)
+        restoreCardFocus(lastCardFocus)
+      } else if (layer === 'selection') {
         setSelected(new Set())
+      } else if (layer === 'search') {
+        setSearch('')
+      } else if (layer === 'attention') {
+        setAttention([])
       }
     }
 
     window.addEventListener('keydown', onKey)
 
     return () => window.removeEventListener('keydown', onKey)
-  }, [selected.size])
+  }, [addStatus, attention.length, lastCardFocus, openId, search, selected.size])
 
   const columnNames = board?.columns.map(col => col.name) ?? []
 
@@ -1167,23 +1354,31 @@ export function KanbanBoardPage() {
     [board]
   )
 
-  // Client-side filters, mirroring the dashboard (search over title/body/id).
-  const filtered = useMemo(() => {
-    if (!board) {
-      return null
-    }
+  const filtered = useMemo(
+    () =>
+      filterBoard(board, {
+        attention,
+        assignee,
+        search,
+        tenant
+      }),
+    [board, search, tenant, assignee, attention]
+  )
 
-    const q = search.trim().toLowerCase()
+  const total = flattenTasks(filtered).length
+  const allCount = flattenTasks(board).length
+  const chips = attentionCounts(flattenTasks(board), Math.floor(Date.now() / 1000))
+  const layout = resolveLayoutMode(viewportWidth, layoutOverride)
+  const hasFilters = boardHasFilters({ attention, assignee, search, tenant })
 
-    const keep = (task: KanbanTask) =>
-      (!q || `${task.title} ${task.body ?? ''} ${task.id}`.toLowerCase().includes(q)) &&
-      (!tenant || task.tenant === tenant) &&
-      (!assignee || task.assignee === assignee)
-
-    return { ...board, columns: board.columns.map(col => ({ ...col, tasks: col.tasks.filter(keep) })) }
-  }, [board, search, tenant, assignee])
-
-  const total = filtered?.columns.reduce((sum, col) => sum + col.tasks.length, 0) ?? 0
+  const surface = boardSurface({
+    error: error ? errText(error) : null,
+    filteredCount: total,
+    hasFilters,
+    loading: !filtered && !error,
+    offline,
+    totalCount: allCount
+  })
 
   const moveMut = useMutation({
     mutationFn: ({ id, status }: { id: string; status: string }) => patchTask(id, { status }),
@@ -1327,39 +1522,90 @@ export function KanbanBoardPage() {
         <BoardSwitcher />
       </Contribute>
 
-      <header className="flex shrink-0 flex-wrap items-center gap-2 px-4 py-2">
-        <h1 className="text-sm font-semibold text-foreground">{k.title}</h1>
-        <span className="rounded-full bg-(--ui-bg-quaternary) px-1.5 py-px text-[0.625rem] tabular-nums text-(--ui-text-tertiary)">
-          {total}
-        </span>
-        {board && (
-          <FilterMenu
-            archived={archived}
-            assignee={assignee}
-            board={board}
-            onArchived={setArchived}
-            onAssignee={setAssignee}
-            onTenant={setTenant}
-            tenant={tenant}
-          />
-        )}
-        <SearchField aria-label={k.filterCards} onChange={setSearch} placeholder={k.filterCards} value={search} />
-        <div className="ml-auto flex items-center gap-1">
-          <Tip label={k.orchestrationSettings}>
-            <Button
-              aria-label={k.orchestrationSettings}
-              className={cn(settingsOpen && 'bg-(--ui-control-active-background) text-foreground')}
-              onClick={() => setSettingsOpen(!settingsOpen)}
-              size="icon-xs"
-              variant="ghost"
-            >
-              <Codicon name="organization" size="0.85rem" />
+      <header className="flex shrink-0 flex-col gap-2 px-4 py-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <h1 className="text-sm font-semibold text-foreground">{k.title}</h1>
+          <span className="rounded-full bg-(--ui-bg-quaternary) px-1.5 py-px text-[0.625rem] tabular-nums text-(--ui-text-tertiary)">
+            {total}
+          </span>
+          {offline && (
+            <span className="text-[0.6875rem] text-(--ui-text-tertiary)">
+              {k.updatesPaused} · {k.retry}
+            </span>
+          )}
+        </div>
+        <div aria-label={k.attention} className="flex flex-wrap items-center gap-1.5" role="toolbar">
+          {ATTENTION_CHIPS.map(chip => {
+            const labels = {
+              blocked: k.chipBlocked,
+              review: k.chipReview,
+              running: k.chipRunning,
+              stale: k.chipStale
+            }
+
+            return (
+              <Button
+                aria-pressed={attention.includes(chip)}
+                key={chip}
+                onClick={() => setAttention(toggleAttention(attention, chip))}
+                size="xs"
+                variant={attention.includes(chip) ? undefined : 'outline'}
+              >
+                {labels[chip]} {chips[chip]}
+              </Button>
+            )
+          })}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {board && (
+            <FilterMenu
+              archived={archived}
+              assignee={assignee}
+              board={board}
+              onArchived={setArchived}
+              onAssignee={setAssignee}
+              onTenant={setTenant}
+              tenant={tenant}
+            />
+          )}
+          <div ref={searchWrapRef}>
+            <SearchField aria-label={k.filterCards} onChange={setSearch} placeholder={k.filterCards} value={search} />
+          </div>
+          <div className="ml-auto flex items-center gap-1">
+            <div aria-label={k.layout} className="flex items-center gap-1" role="group">
+              <Button
+                aria-pressed={layout === 'list'}
+                onClick={() => setLayoutOverride('list')}
+                size="xs"
+                variant={layout === 'list' ? undefined : 'ghost'}
+              >
+                {k.listView}
+              </Button>
+              <Button
+                aria-pressed={layout === 'board'}
+                onClick={() => setLayoutOverride('board')}
+                size="xs"
+                variant={layout === 'board' ? undefined : 'ghost'}
+              >
+                {k.boardView}
+              </Button>
+            </div>
+            <Tip label={k.orchestrationSettings}>
+              <Button
+                aria-label={k.more}
+                className={cn(settingsOpen && 'bg-(--ui-control-active-background) text-foreground')}
+                onClick={() => setSettingsOpen(!settingsOpen)}
+                size="icon-xs"
+                variant="ghost"
+              >
+                <Codicon name="organization" size="0.85rem" />
+              </Button>
+            </Tip>
+            <Button onClick={() => setAddStatus(GLOBAL_CREATE)} size="sm">
+              <Codicon name="add" size="0.8rem" />
+              {k.newTask}
             </Button>
-          </Tip>
-          <Button onClick={() => setAddStatus('triage')} size="sm">
-            <Codicon name="add" size="0.8rem" />
-            {k.newTask}
-          </Button>
+          </div>
         </div>
       </header>
 
@@ -1367,24 +1613,67 @@ export function KanbanBoardPage() {
 
       {board && <Intro />}
 
-      {errorMessage && !board ? (
+      {surface === 'error' || (surface === 'offline' && !filtered) ? (
         <div className="grid flex-1 place-items-center">
-          <ErrorState title={errorMessage} />
+          <ErrorState title={errorMessage || k.updatesPaused} />
         </div>
-      ) : !filtered ? (
+      ) : surface === 'loading' ? (
         <div className="grid flex-1 place-items-center">
           <Loader type="lemniscate-bloom" />
         </div>
-      ) : total === 0 ? (
+      ) : surface === 'empty' || surface === 'no-match' ? (
         <div className="grid flex-1 place-items-center px-4 text-center">
           <div className="flex flex-col items-center gap-2">
             <Codicon className="text-(--ui-text-quaternary)" name="project" size="1.25rem" />
-            <p className="text-xs text-(--ui-text-tertiary)">{search || tenant || assignee ? k.noMatch : k.noTasks}</p>
-            <Button className="mt-0.5" onClick={() => setAddStatus('triage')} size="sm" variant="outline">
-              <Codicon name="add" size="0.75rem" />
-              {k.newTask}
-            </Button>
+            <p className="text-xs text-(--ui-text-tertiary)">{surface === 'no-match' ? k.noMatch : k.noTasks}</p>
+            {surface === 'no-match' ? (
+              <Button
+                className="mt-0.5"
+                onClick={() => {
+                  setSearch('')
+                  setTenant('')
+                  setAssignee('')
+                  setAttention([])
+                }}
+                size="sm"
+                variant="outline"
+              >
+                {k.clearFilters}
+              </Button>
+            ) : (
+              <Button className="mt-0.5" onClick={() => setAddStatus(GLOBAL_CREATE)} size="sm" variant="outline">
+                <Codicon name="add" size="0.75rem" />
+                {k.createFirstTask}
+              </Button>
+            )}
           </div>
+        </div>
+      ) : layout === 'list' && filtered ? (
+        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pt-1 pb-3">
+          {listSections(filtered)
+            .filter(section => section.tasks.length > 0)
+            .map(section => (
+              <section key={section.name}>
+                <h2 className="mb-1.5 text-[0.75rem] font-semibold text-(--ui-text-secondary)">
+                  {columnLabel(k, section.name)}{' '}
+                  <span className="font-normal text-(--ui-text-quaternary)">{section.tasks.length}</span>
+                </h2>
+                <div className="flex flex-col gap-2">
+                  {section.tasks.map(task => (
+                    <Card
+                      columns={columnNames}
+                      key={task.id}
+                      onDelete={id => deleteMut.mutate(id)}
+                      onMove={onMove}
+                      onOpen={openTask}
+                      onToggleSelect={toggleSelect}
+                      selected={selected.has(task.id)}
+                      task={task}
+                    />
+                  ))}
+                </div>
+              </section>
+            ))}
         </div>
       ) : (
         <div
@@ -1392,7 +1681,7 @@ export function KanbanBoardPage() {
           onMouseDown={onMouseDown}
           ref={lanesRef}
         >
-          {filtered.columns.map(col => {
+          {filtered?.columns.map(col => {
             const auto = boardHasWork && col.tasks.length === 0
 
             return (
@@ -1405,7 +1694,7 @@ export function KanbanBoardPage() {
                 onDelete={id => deleteMut.mutate(id)}
                 onDropTask={onMove}
                 onMove={onMove}
-                onOpen={setOpenId}
+                onOpen={openTask}
                 onToggle={() => toggleLane(col.name, auto)}
                 onToggleSelect={toggleSelect}
                 selected={selected}
@@ -1424,8 +1713,21 @@ export function KanbanBoardPage() {
         />
       )}
 
-      <NewTaskDialog onClose={() => setAddStatus(null)} parents={parentOptions} target={addStatus} />
-      <TaskDrawer columns={columnNames} id={openId} onClose={() => setOpenId(null)} onOpen={setOpenId} />
+      <NewTaskDialog
+        onClose={() => setAddStatus(null)}
+        onOpen={openTask}
+        parents={parentOptions}
+        target={addStatus}
+      />
+      <TaskDrawer
+        columns={columnNames}
+        id={openId}
+        onClose={() => {
+          setOpenId(null)
+          restoreCardFocus(lastCardFocus)
+        }}
+        onOpen={openTask}
+      />
     </div>
   )
 }

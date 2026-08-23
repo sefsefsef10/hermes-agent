@@ -27,7 +27,8 @@ import {
   screen,
   session,
   shell,
-  systemPreferences
+  systemPreferences,
+  Tray
 } from 'electron'
 
 import { classifyActiveRuntime } from './active-runtime-state'
@@ -61,6 +62,7 @@ import {
 import { decideBootstrapRepair } from './bootstrap-repair-guard'
 import { runBootstrap } from './bootstrap-runner'
 import { detectBundleSkew } from './bundle-skew'
+import { closeToTrayEnabled, shouldHideMainWindowOnClose } from './close-to-tray'
 import { applyConnectionChange } from './connection-apply'
 import {
   apiRequestRegistryConnectionId,
@@ -1286,6 +1288,9 @@ function registerMediaProtocol() {
 }
 
 let mainWindow = null
+let closeToTrayPreference = true
+let tray = null
+let appQuitRequested = false
 const backendConnectionState = createBackendConnectionState<ReturnType<typeof spawn>, any>()
 const remoteLiveness = new RemoteLivenessTracker()
 const remoteRevalidation = new RemoteRevalidationCoordinator()
@@ -6217,6 +6222,71 @@ function registerPowerResumeListeners() {
 
 function getAppIconPath() {
   return APP_ICON_PATHS.find(fileExists)
+}
+
+function showMainWindowFromTray() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow()
+  }
+
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return
+  }
+
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore()
+  }
+
+  mainWindow.show()
+  mainWindow.focus()
+}
+
+function destroyTray() {
+  tray?.destroy()
+  tray = null
+}
+
+function quitFromTray() {
+  // A hidden owner can make the active-work confirmation invisible on Windows.
+  // Restore the main window before entering the normal guarded quit path.
+  showMainWindowFromTray()
+  app.quit()
+}
+
+function syncCloseToTray() {
+  if (!closeToTrayPreference || IS_MAC) {
+    destroyTray()
+
+    return
+  }
+
+  if (tray) {
+    return
+  }
+
+  const icon = getAppIconPath()
+
+  if (!icon) {
+    rememberLog('[close-to-tray] app icon unavailable; leaving normal close behavior enabled')
+
+    return
+  }
+
+  try {
+    tray = new Tray(icon)
+    tray.setToolTip('Hermes')
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: 'Show Hermes', click: showMainWindowFromTray },
+        { type: 'separator' },
+        { label: 'Quit', click: quitFromTray }
+      ])
+    )
+    tray.on('double-click', showMainWindowFromTray)
+  } catch (error) {
+    tray = null
+    rememberLog(`[close-to-tray] tray creation failed: ${error?.message || error}`)
+  }
 }
 
 function sendOpenUpdatesRequested() {
@@ -12151,6 +12221,18 @@ function createWindow() {
   bindGeometryPersistence(mainWindow, schedulePersistWindowState)
   mainWindow.on('maximize', schedulePersistWindowState)
   mainWindow.on('unmaximize', schedulePersistWindowState)
+  mainWindow.on('close', event => {
+    if (
+      shouldHideMainWindowOnClose({
+        appQuitting: appQuitRequested,
+        enabled: closeToTrayPreference && Boolean(tray),
+        platform: process.platform
+      })
+    ) {
+      event.preventDefault()
+      mainWindow?.hide()
+    }
+  })
   mainWindow.on('close', () => schedulePersistWindowState.flush())
 
   // the closed wrapper remains truthy, so clear only the window this callback owns.
@@ -14304,6 +14386,36 @@ ipcMain.on('hermes:keep-awake', (_event, on) => {
   }
 })
 
+// Close-to-tray is a device-local Desktop preference, enabled by default.
+// Electron owns the persisted copy because it must decide what X means even
+// before the renderer (and its localStorage mirror) has loaded.
+const CLOSE_TO_TRAY_CONFIG_PATH = path.join(app.getPath('userData'), 'close-to-tray.json')
+
+function readPersistedCloseToTray() {
+  try {
+    return closeToTrayEnabled(JSON.parse(fs.readFileSync(CLOSE_TO_TRAY_CONFIG_PATH, 'utf8')))
+  } catch {
+    return true
+  }
+}
+
+ipcMain.on('hermes:close-to-tray:get', event => {
+  event.returnValue = closeToTrayPreference
+})
+
+ipcMain.on('hermes:close-to-tray', (_event, enabled) => {
+  closeToTrayPreference = Boolean(enabled)
+
+  try {
+    fs.mkdirSync(path.dirname(CLOSE_TO_TRAY_CONFIG_PATH), { recursive: true })
+    fs.writeFileSync(CLOSE_TO_TRAY_CONFIG_PATH, JSON.stringify({ enabled: closeToTrayPreference }, null, 2), 'utf8')
+  } catch (error) {
+    rememberLog(`[close-to-tray] write failed: ${error?.message || error}`)
+  }
+
+  syncCloseToTray()
+})
+
 // Quick Entry: the renderer reads the live registration state on settings mount
 // and writes the preference back. Main is authoritative — it owns the OS
 // accelerator — so both handlers return the state that ACTUALLY resulted,
@@ -15081,6 +15193,8 @@ app.whenReady().then(() => {
   configureSpellChecker()
   registerPowerResumeListeners()
   keepAwake.set(readPersistedKeepAwake())
+  closeToTrayPreference = readPersistedCloseToTray()
+  syncCloseToTray()
   f12Blocked = readPersistedDisableF12()
   // Seed this before the first window exists: a picker can open before
   // startHermes() finishes resolving the configured backend.
@@ -15198,6 +15312,11 @@ app.on('before-quit', event => {
   if (heldQuitForActiveWork(event)) {
     return
   }
+
+  // From this point the quit is explicit and approved. Let window close events
+  // pass through instead of turning the shutdown into another tray hide.
+  appQuitRequested = true
+  destroyTray()
 
   if (!backendQuitTeardownDone) {
     event.preventDefault()

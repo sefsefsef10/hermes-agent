@@ -9,6 +9,7 @@ import { Input } from '@/components/ui/input'
 import { getElevenLabsVoices, getHermesConfigSchema, saveHermesConfig } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
+import { $closeToTray, setCloseToTray } from '@/store/close-to-tray'
 import { confirm } from '@/store/confirm'
 import {
   $dataUrlReadMaxMb,
@@ -89,6 +90,7 @@ function ConfigSettingsInner({
   const { t } = useI18n()
   const c = t.settings.config
   const keepAwake = useStore($keepAwake)
+  const closeToTray = useStore($closeToTray)
   const disableF12 = useStore($disableF12)
   // The editable draft is local (debounced autosave watches it), but it's seeded
   // from — and saved back through — the shared config cache, so edits are visible
@@ -374,6 +376,14 @@ function ConfigSettingsInner({
             label={c.keepAwakeTitle}
             onChange={setKeepAwake}
           />
+          {window.hermesDesktop?.closeToTraySupported !== false && (
+            <ToggleRow
+              checked={closeToTray}
+              description={c.closeToTrayDesc}
+              label={c.closeToTrayTitle}
+              onChange={setCloseToTray}
+            />
+          )}
           <ToggleRow
             checked={disableF12}
             description={c.disableF12Desc}

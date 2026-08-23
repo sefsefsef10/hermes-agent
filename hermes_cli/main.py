@@ -13301,7 +13301,13 @@ def main():
 
     sessions_list = sessions_subparsers.add_parser("list", help="List recent sessions")
     sessions_list.add_argument(
-        "--source", help="Filter by source (cli, telegram, discord, etc.)"
+        "--source",
+        help=(
+            "Filter by source (cli, telegram, discord, etc.). "
+            "Omitting this flag hides source=tool sessions. "
+            "User-recoverable durable specialist profile sessions must use "
+            "cli or another visible source, not tool."
+        ),
     )
     sessions_list.add_argument(
         "--limit", type=int, default=20, help="Max sessions to show"
@@ -13766,7 +13772,13 @@ def main():
         help="Interactive session picker — browse, search, and resume sessions",
     )
     sessions_browse.add_argument(
-        "--source", help="Filter by source (cli, telegram, discord, etc.)"
+        "--source",
+        help=(
+            "Filter by source (cli, telegram, discord, etc.). "
+            "Omitting this flag hides source=tool sessions. "
+            "User-recoverable durable specialist profile sessions must use "
+            "cli or another visible source, not tool."
+        ),
     )
     sessions_browse.add_argument(
         "--limit", type=int, default=500, help="Max sessions to load (default: 500)"

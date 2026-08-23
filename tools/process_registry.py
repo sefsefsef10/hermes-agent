@@ -352,6 +352,57 @@ def _stop_systemd_unit(unit_name: str) -> bool:
         return False
 
 
+def _wait_for_pty_exit(pty_proc: Any, timeout: float = 5.0) -> bool:
+    """Poll a PTY backend until exit without calling its blocking wait alive."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            alive = bool(pty_proc.isalive())
+        except Exception:
+            return False
+        if not alive:
+            try:
+                pty_proc.wait()
+            except Exception:
+                pass
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def _cleanup_pty_after_setup_failure(pty_proc: Any, systemd_unit: str = "") -> None:
+    """Best-effort bounded cleanup for pywinpty and ptyprocess handles."""
+    scope_stopped = False
+    if systemd_unit:
+        try:
+            scope_stopped = _stop_systemd_unit(systemd_unit)
+        except Exception:
+            pass
+
+    if not scope_stopped:
+        try:
+            pty_proc.terminate(force=False)
+        except Exception:
+            pass
+    if _wait_for_pty_exit(pty_proc):
+        return
+
+    try:
+        pty_proc.terminate(force=True)
+    except Exception:
+        pass
+    if _wait_for_pty_exit(pty_proc):
+        return
+
+    try:
+        hard_kill_signal = getattr(signal, "SIGKILL", signal.SIGTERM)
+        pty_proc.kill(hard_kill_signal)
+    except Exception:
+        pass
+    _wait_for_pty_exit(pty_proc)
+
+
 def format_uptime_short(seconds: int) -> str:
     s = max(0, int(seconds))
     if s < 60:
@@ -376,6 +427,7 @@ class ProcessSession:
     cwd: Optional[str] = None                   # Working directory
     started_at: float = 0.0                     # time.time() of spawn (wall clock)
     host_start_time: Optional[int] = None       # kernel start ticks (/proc/<pid>/stat f22) — PID-reuse guard
+    sandbox_start_time: Optional[int] = None    # sandbox /proc start ticks for PID/PGID reuse protection
     exited: bool = False                        # Whether the process has finished
     exit_code: Optional[int] = None             # Exit code (None if still running)
     completion_reason: str = "exited"           # exited|killed|lost|failed_start|already_exited
@@ -446,6 +498,7 @@ class ProcessRegistry:
 
         # Side-channel for check_interval watchers (gateway reads after agent run)
         self.pending_watchers: List[Dict[str, Any]] = []
+        self._watcher_lock = threading.Lock()
 
         # Notification queue — unified queue for all background process events.
         # Completion notifications (notify_on_complete) and watch pattern matches
@@ -494,6 +547,27 @@ class ProcessRegistry:
         # terminal tab. Distinct from kill — the process keeps running; only the
         # UI view is dropped (the user can reopen it from the status stack).
         self.on_close = None
+
+    def enqueue_watcher(self, watcher: Dict[str, Any]) -> None:
+        """Publish a watcher under the same lock used by drain_pending_watchers.
+
+        Gateway drains can yield while starting watcher tasks.  Keeping the
+        shared list behind one lock makes enqueue-vs-drain a true ownership
+        transfer instead of relying on list reassignment being race-safe.
+        """
+        with self._watcher_lock:
+            self.pending_watchers.append(watcher)
+
+    def drain_pending_watchers(self) -> List[Dict[str, Any]]:
+        """Atomically detach the current watcher batch."""
+        with self._watcher_lock:
+            watchers = self.pending_watchers
+            self.pending_watchers = []
+            return watchers
+
+    def has_pending_watchers(self) -> bool:
+        with self._watcher_lock:
+            return bool(self.pending_watchers)
 
     @staticmethod
     def _clean_shell_noise(text: str) -> str:
@@ -971,6 +1045,102 @@ class ProcessRegistry:
                 logger.debug("Could not resolve environment temp dir: %s", exc)
         return "/tmp"
 
+    @staticmethod
+    def _env_process_state(env: Any, pid: int, expected_start: int) -> str:
+        """Return alive/dead/reused/unknown for an owned sandbox process group."""
+        if env is None or not pid or not expected_start:
+            return "unknown"
+        command = (
+            f"if kill -0 -- -{int(pid)} 2>/dev/null; then "
+            f"s=$(awk '{{print $22}}' /proc/{int(pid)}/stat 2>/dev/null) || exit 3; "
+            "printf 'alive:%s\\n' \"$s\"; "
+            "else printf 'dead\\n'; fi"
+        )
+        try:
+            result = env.execute(command, timeout=5)
+        except Exception:
+            return "unknown"
+        output = str(result.get("output") or "").strip()
+        if output == "dead":
+            return "dead"
+        if output.startswith("alive:"):
+            observed = output.partition(":")[2].strip()
+            if not observed.isdigit():
+                return "unknown"
+            return "alive" if int(observed) == int(expected_start) else "reused"
+        return "unknown"
+
+    @staticmethod
+    def _env_group_alive(env: Any, pid: int) -> Optional[bool]:
+        """Return whether an owned process group has non-zombie members."""
+        if env is None or not pid:
+            return None
+        command = (
+            "if ps -eo pgid=,stat= 2>/dev/null | "
+            f"awk '$1 == {int(pid)} && $2 !~ /^Z/ {{ found=1 }} "
+            "END { exit !found }'; then printf 'alive\\n'; "
+            "else printf 'dead\\n'; fi"
+        )
+        try:
+            output = str(env.execute(command, timeout=5).get("output") or "").strip()
+        except Exception:
+            return None
+        if output == "alive":
+            return True
+        if output == "dead":
+            return False
+        return None
+
+    def _terminate_env_group(self, session: ProcessSession) -> bool:
+        """Terminate the owned sandbox process group and positively confirm exit."""
+        env, pid, expected = session.env_ref, session.pid, session.sandbox_start_time
+        if env is None or not pid or not expected:
+            return False
+        state = self._env_process_state(env, pid, expected)
+        if state == "dead":
+            return True
+        if state != "alive":
+            return False
+        try:
+            env.execute(f"kill -TERM -- -{int(pid)} 2>/dev/null", timeout=5)
+        except Exception:
+            pass
+        deadline = time.monotonic() + self._daemon_term_grace_seconds()
+        while time.monotonic() < deadline:
+            alive = self._env_group_alive(env, pid)
+            if alive is False:
+                return True
+            if alive is None:
+                return False
+            time.sleep(0.05)
+        if self._env_group_alive(env, pid) is not True:
+            return False
+        try:
+            env.execute(f"kill -KILL -- -{int(pid)} 2>/dev/null", timeout=5)
+        except Exception:
+            pass
+        confirm_deadline = time.monotonic() + 2.0
+        while time.monotonic() < confirm_deadline:
+            alive = self._env_group_alive(env, pid)
+            if alive is False:
+                return True
+            if alive is None:
+                return False
+            time.sleep(0.05)
+        return False
+
+    def _commit_running(self, session: ProcessSession) -> None:
+        """Insert into ``_running`` and checkpoint before any reader/poller starts.
+
+        ``_move_to_finished`` only enqueues ``notify_on_complete`` when the
+        session was actually in ``_running``. Registering first closes the race
+        where a short-lived child exits before the insert.
+        """
+        with self._lock:
+            self._prune_if_needed()
+            self._running[session.id] = session
+        self._write_checkpoint()
+
     def spawn_local(
         self,
         command: str,
@@ -979,11 +1149,25 @@ class ProcessRegistry:
         session_key: str = "",
         env_vars: dict = None,
         use_pty: bool = False,
+        *,
+        notify_on_complete: bool = False,
+        watch_patterns: Optional[List[str]] = None,
+        watcher_platform: str = "",
+        watcher_chat_id: str = "",
+        watcher_user_id: str = "",
+        watcher_user_name: str = "",
+        watcher_thread_id: str = "",
+        watcher_message_id: str = "",
+        watcher_interval: int = 0,
+        parent_session_id: str = "",
     ) -> ProcessSession:
         """
         Spawn a background process locally.
 
         Only for TERMINAL_ENV=local. Other backends use spawn_via_env().
+
+        Notification metadata is applied at ProcessSession construction so a
+        child that exits before spawn returns still notifies exactly once.
 
         Args:
             use_pty: If True, use a pseudo-terminal via ptyprocess for interactive
@@ -1006,6 +1190,16 @@ class ProcessRegistry:
             session_key=session_key,
             cwd=_resolve_safe_cwd(cwd or os.getcwd()),
             started_at=time.time(),
+            notify_on_complete=bool(notify_on_complete),
+            watch_patterns=list(watch_patterns) if watch_patterns else [],
+            watcher_platform=watcher_platform or "",
+            watcher_chat_id=watcher_chat_id or "",
+            watcher_user_id=watcher_user_id or "",
+            watcher_user_name=watcher_user_name or "",
+            watcher_thread_id=watcher_thread_id or "",
+            watcher_message_id=watcher_message_id or "",
+            watcher_interval=int(watcher_interval or 0),
+            parent_session_id=parent_session_id or "",
         )
 
         pty_scope_attempted = False
@@ -1056,26 +1250,39 @@ class ProcessRegistry:
                 # Store the pty handle on the session for read/write
                 session._pty = pty_proc
 
-                # PTY reader thread
-                reader = threading.Thread(
-                    target=self._pty_reader_loop,
-                    args=(session,),
-                    daemon=True,
-                    name=f"proc-pty-reader-{session.id}",
-                )
-                session._reader_thread = reader
-                reader.start()
-
-                with self._lock:
-                    self._prune_if_needed()
-                    self._running[session.id] = session
-
-                self._write_checkpoint()
+                try:
+                    # Construct, register, and start as one cleanup-protected
+                    # seam.  Checkpoint failure and Thread() failure both occur
+                    # after the child exists and must reap it before returning.
+                    reader = threading.Thread(
+                        target=self._pty_reader_loop,
+                        args=(session,),
+                        daemon=True,
+                        name=f"proc-pty-reader-{session.id}",
+                    )
+                    session._reader_thread = reader
+                    self._commit_running(session)
+                    reader.start()
+                except Exception:
+                    # The PTY child has already started.  Never fall through to
+                    # pipe mode: doing so would execute the command twice.
+                    with self._lock:
+                        self._running.pop(session.id, None)
+                    _cleanup_pty_after_setup_failure(
+                        pty_proc,
+                        session.systemd_unit if pty_scope_attempted else "",
+                    )
+                    raise
                 return session
 
             except ImportError:
                 logger.warning("ptyprocess not installed, falling back to pipe mode")
             except Exception as e:
+                # A failure after PtyProcess.spawn() means the command exists.
+                # Cleanup is handled above for reader setup; do not launch a
+                # second copy through pipe fallback.
+                if "pty_proc" in locals():
+                    raise
                 logger.warning("PTY spawn failed (%s), falling back to pipe mode", e)
                 if pty_scope_attempted and session.systemd_unit:
                     if not _stop_systemd_unit(session.systemd_unit):
@@ -1162,7 +1369,9 @@ class ProcessRegistry:
         session.host_start_time = self._safe_host_start_time(session.pid)
 
         try:
-            # Start output reader thread
+            # Create the reader before registering so Thread() failure cannot
+            # leave an un-reaped child in ``_running``. Register + checkpoint
+            # before start() so a short-lived child cannot finish first.
             reader = threading.Thread(
                 target=self._reader_loop,
                 args=(session,),
@@ -1170,14 +1379,11 @@ class ProcessRegistry:
                 name=f"proc-reader-{session.id}",
             )
             session._reader_thread = reader
+            self._commit_running(session)
             reader.start()
-
-            with self._lock:
-                self._prune_if_needed()
-                self._running[session.id] = session
-
-            self._write_checkpoint()
         except Exception:
+            with self._lock:
+                self._running.pop(session.id, None)
             # Post-Popen setup failed — kill the orphaned subprocess (and any
             # descendants spawned via setsid) before re-raising so they do not
             # leak as untracked background processes.
@@ -1217,6 +1423,17 @@ class ProcessRegistry:
         task_id: str = "",
         session_key: str = "",
         timeout: int = 10,
+        *,
+        notify_on_complete: bool = False,
+        watch_patterns: Optional[List[str]] = None,
+        watcher_platform: str = "",
+        watcher_chat_id: str = "",
+        watcher_user_id: str = "",
+        watcher_user_name: str = "",
+        watcher_thread_id: str = "",
+        watcher_message_id: str = "",
+        watcher_interval: int = 0,
+        parent_session_id: str = "",
     ) -> ProcessSession:
         """
         Spawn a background process through a non-local environment backend.
@@ -1238,6 +1455,16 @@ class ProcessRegistry:
             started_at=time.time(),
             env_ref=env,
             pid_scope="sandbox",
+            notify_on_complete=bool(notify_on_complete),
+            watch_patterns=list(watch_patterns) if watch_patterns else [],
+            watcher_platform=watcher_platform or "",
+            watcher_chat_id=watcher_chat_id or "",
+            watcher_user_id=watcher_user_id or "",
+            watcher_user_name=watcher_user_name or "",
+            watcher_thread_id=watcher_thread_id or "",
+            watcher_message_id=watcher_message_id or "",
+            watcher_interval=int(watcher_interval or 0),
+            parent_session_id=parent_session_id or "",
         )
 
         # Run the command in the sandbox with output capture
@@ -1245,16 +1472,27 @@ class ProcessRegistry:
         log_path = f"{temp_dir}/hermes_bg_{session.id}.log"
         pid_path = f"{temp_dir}/hermes_bg_{session.id}.pid"
         exit_path = f"{temp_dir}/hermes_bg_{session.id}.exit"
-        quoted_command = shlex.quote(command)
         quoted_temp_dir = shlex.quote(temp_dir)
         quoted_log_path = shlex.quote(log_path)
         quoted_pid_path = shlex.quote(pid_path)
         quoted_exit_path = shlex.quote(exit_path)
+        wrapped_command = (
+            # ``setsid`` may fork when its caller is already a process-group
+            # leader, so the launcher's ``$!`` is not a stable ownership PID.
+            # Publish the actual session leader from inside the new shell.
+            "start=$(awk '{print $22}' /proc/$$/stat) && "
+            f"printf '%s %s\\n' \"$$\" \"$start\" > {quoted_pid_path}; "
+            f"( {command} ); rc=$?; printf '%s\\n' \"$rc\" > {quoted_exit_path}; exit \"$rc\""
+        )
+        quoted_command = shlex.quote(wrapped_command)
         bg_command = (
             f"mkdir -p {quoted_temp_dir} && "
-            f"( nohup bash -lc {quoted_command} > {quoted_log_path} 2>&1; "
-            f"rc=$?; printf '%s\\n' \"$rc\" > {quoted_exit_path} ) & "
-            f"echo $! > {quoted_pid_path} && cat {quoted_pid_path}"
+            f"rm -f {quoted_pid_path} && "
+            f"nohup setsid bash -lc {quoted_command} > {quoted_log_path} 2>&1 < /dev/null & "
+            "i=0; "
+            f"while [ ! -s {quoted_pid_path} ] && [ \"$i\" -lt 100 ]; "
+            "do i=$((i + 1)); sleep 0.01; done; "
+            f"cat {quoted_pid_path} 2>/dev/null"
         )
 
         try:
@@ -1266,9 +1504,10 @@ class ProcessRegistry:
             output = result.get("output", "").strip()
             # Try to extract the PID from the output
             for line in output.splitlines():
-                line = line.strip()
-                if line.isdigit():
-                    session.pid = int(line)
+                parts = line.strip().split()
+                if len(parts) == 2 and all(part.isdigit() for part in parts):
+                    session.pid = int(parts[0])
+                    session.sandbox_start_time = int(parts[1])
                     break
             # If the wrapper couldn't produce a PID (for example, syntax
             # error or broken redirect), treat it as a failed launch instead
@@ -1297,15 +1536,27 @@ class ProcessRegistry:
                 name=f"proc-poller-{session.id}",
             )
             session._reader_thread = reader
-            reader.start()
-
-        with self._lock:
-            self._prune_if_needed()
-            if not session.exited:
-                self._running[session.id] = session
-
-        if not session.exited:
-            self._write_checkpoint()
+            try:
+                self._commit_running(session)
+                reader.start()
+            except Exception:
+                terminated = self._terminate_env_group(session)
+                if terminated:
+                    with self._lock:
+                        self._running.pop(session.id, None)
+                    self._write_checkpoint()
+                else:
+                    # Keep ownership when exit cannot be proved. Losing the
+                    # poller is recoverable; losing the only management record
+                    # for a potentially live process tree is not.
+                    logger.error(
+                        "Sandbox process %s cleanup could not be confirmed; retaining ownership",
+                        session.id,
+                    )
+                raise
+        else:
+            with self._lock:
+                self._prune_if_needed()
 
         return session
 
@@ -2123,8 +2374,12 @@ class ProcessRegistry:
                 # shell wrapper and leaves Git Bash descendants behind.
                 self._terminate_host_pid(session.process.pid, session.host_start_time)
             elif session.env_ref and session.pid:
-                # Non-local -- kill inside sandbox
-                session.env_ref.execute(f"kill {session.pid} 2>/dev/null", timeout=5)
+                # Non-local -- verify the recorded kernel identity and reap the
+                # whole sandbox group, including descendants that outlive the leader.
+                if not self._terminate_env_group(session):
+                    raise RuntimeError(
+                        "Sandbox process-group cleanup could not be safely confirmed"
+                    )
             elif session.detached and session.pid_scope == "host" and session.pid:
                 # Identity check, not bare liveness: if the PID is gone OR was
                 # recycled onto an unrelated process, treat our process as
@@ -2537,58 +2792,57 @@ class ProcessRegistry:
         extra_entries: Optional[List[Dict[str, Any]]] = None,
     ):
         """Write running process metadata to checkpoint file atomically."""
-        try:
-            with self._lock:
-                entries = []
-                for s in self._running.values():
-                    if not s.exited:
-                        # Lazily backfill the kernel start time for host PIDs so
-                        # recovery after restart can detect PID recycling even
-                        # for sessions spawned before this field existed.
-                        if s.host_start_time is None and s.pid_scope == "host" and s.pid:
-                            s.host_start_time = self._safe_host_start_time(s.pid)
-                        entries.append({
-                            "session_id": s.id,
-                            # Redact inline credentials before persisting to
-                            # disk — the checkpoint file lives under
-                            # ~/.hermes/processes.json with the raw command
-                            # (issue #77484). Recovery only uses command for
-                            # display/logging (the process is already running;
-                            # adoption re-validates the PID, never re-runs the
-                            # command), so masking is lossless.
-                            "command": redact_sensitive_text(s.command, code_file=True),
-                            "pid": s.pid,
-                            "pid_scope": s.pid_scope,
-                            "host_start_time": s.host_start_time,
-                            "systemd_unit": s.systemd_unit,
-                            "cwd": s.cwd,
-                            "started_at": s.started_at,
-                            "task_id": s.task_id,
-                            "session_key": s.session_key,
-                            "watcher_platform": s.watcher_platform,
-                            "watcher_chat_id": s.watcher_chat_id,
-                            "watcher_user_id": s.watcher_user_id,
-                            "watcher_user_name": s.watcher_user_name,
-                            "watcher_thread_id": s.watcher_thread_id,
-                            "watcher_message_id": s.watcher_message_id,
-                            "watcher_interval": s.watcher_interval,
-                            "parent_session_id": s.parent_session_id,
-                            "notify_on_complete": s.notify_on_complete,
-                            "watch_patterns": s.watch_patterns,
-                        })
-                if extra_entries:
-                    tracked_ids = {item.get("session_id") for item in entries}
-                    entries.extend(
-                        item
-                        for item in extra_entries
-                        if item.get("session_id") not in tracked_ids
-                    )
-            
-            # Atomic write to avoid corruption on crash
-            from utils import atomic_json_write
-            atomic_json_write(CHECKPOINT_PATH, entries)
-        except Exception as e:
-            logger.debug("Failed to write checkpoint file: %s", e, exc_info=True)
+        with self._lock:
+            entries = []
+            for s in self._running.values():
+                if not s.exited:
+                    # Lazily backfill the kernel start time for host PIDs so
+                    # recovery after restart can detect PID recycling even
+                    # for sessions spawned before this field existed.
+                    if s.host_start_time is None and s.pid_scope == "host" and s.pid:
+                        s.host_start_time = self._safe_host_start_time(s.pid)
+                    entries.append({
+                        "session_id": s.id,
+                        # Redact inline credentials before persisting to
+                        # disk — the checkpoint file lives under
+                        # ~/.hermes/processes.json with the raw command
+                        # (issue #77484). Recovery only uses command for
+                        # display/logging (the process is already running;
+                        # adoption re-validates the PID, never re-runs the
+                        # command), so masking is lossless.
+                        "command": redact_sensitive_text(s.command, code_file=True),
+                        "pid": s.pid,
+                        "pid_scope": s.pid_scope,
+                        "host_start_time": s.host_start_time,
+                        "sandbox_start_time": s.sandbox_start_time,
+                        "systemd_unit": s.systemd_unit,
+                        "cwd": s.cwd,
+                        "started_at": s.started_at,
+                        "task_id": s.task_id,
+                        "session_key": s.session_key,
+                        "watcher_platform": s.watcher_platform,
+                        "watcher_chat_id": s.watcher_chat_id,
+                        "watcher_user_id": s.watcher_user_id,
+                        "watcher_user_name": s.watcher_user_name,
+                        "watcher_thread_id": s.watcher_thread_id,
+                        "watcher_message_id": s.watcher_message_id,
+                        "watcher_interval": s.watcher_interval,
+                        "parent_session_id": s.parent_session_id,
+                        "notify_on_complete": s.notify_on_complete,
+                        "watch_patterns": s.watch_patterns,
+                    })
+            if extra_entries:
+                tracked_ids = {item.get("session_id") for item in entries}
+                entries.extend(
+                    item
+                    for item in extra_entries
+                    if item.get("session_id") not in tracked_ids
+                )
+
+        # Atomic write errors are part of the spawn transaction and must reach
+        # the caller; swallowing them creates untracked live processes.
+        from utils import atomic_json_write
+        atomic_json_write(CHECKPOINT_PATH, entries)
 
     def recover_from_checkpoint(self) -> int:
         """
@@ -2680,7 +2934,7 @@ class ProcessRegistry:
 
             # Re-enqueue watcher so gateway can resume notifications
             if session.watcher_interval > 0:
-                self.pending_watchers.append({
+                self.enqueue_watcher({
                     "session_id": session.id,
                     "check_interval": session.watcher_interval,
                     "session_key": session.session_key,
